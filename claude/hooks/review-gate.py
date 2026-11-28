@@ -29,7 +29,9 @@ a hook payload (pre-push hook, CI, other tools). Exit 0 allows, 2 blocks, and ba
 The hook above parses its payload and calls the same evaluate() function.
 
 Attest mode: `review-gate.py attest` prints `Review-Gate: <tree>` (with ` skipped: <reason>` for a skip)
-when a valid mark covers the current code, else exits 2. `verify-attestation --tree H --text-file F`
+when a valid mark covers the current code, else exits 2. A clean mark for older code carries to HEAD (NFX-302) when
+every commit since it is a clean merge of the base branch (`--base BRANCH`, default the default branch), the PR diff
+has the same patch-id and the check passes on the new tree; see carry_over. `verify-attestation --tree H --text-file F`
 (CI) exits 0 when F holds that line for tree H. An honor-system claim, see docs/review-gate.md.
 `verify-tier --tier-json J --text-file F --author-association A` (CI, NFX-70) exits 2 when a `Review-Tier:` line
 in F is below the tier in J (tier.py's JSON for the PR diff). Overrides count only for OWNER or MEMBER (NFX-95).
@@ -474,7 +476,7 @@ def trusted_check(cwd):
     default branch at all does the working-tree copy count. CI always reads the base branch."""
     try:
         # Imported here, not at load: the hook and `check` (the agy adapter hashes only the gate and the parser) must
-        # never run a file nothing verified. Only --mark and run-check get here (NFX-108).
+        # never run a file nothing verified. Only --mark, run-check and attest's carry-over get here (NFX-108, NFX-302).
         import git_refs
     except Exception as e:
         raise RuntimeError(f"cannot load git_refs.py next to {SCRIPT}: {e}. Re-run the NousFX sync (in a cloud session: merge the review-gate hook from project-setup's assets/settings.json again).")
@@ -650,6 +652,8 @@ def mark(argv):
     tree = worktree_tree(cwd)
     marker = {"tree": tree, "branch": branch,
               "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "findings_open": findings, "skipped": skip}
+    if head_tree(cwd) == tree:  # the reviewed commit, where `attest` starts a carry-over (NFX-302)
+        marker["head"] = git(["rev-parse", "HEAD"], cwd)
     if tier is not None and not skip:  # a skip ran no review, so it has no tier
         computed, why, note = computed_tier(cwd)
         if note:
@@ -1128,13 +1132,149 @@ def attested_trees(text):
     return [m.group(1).lower() for m in ATTEST_LINE.finditer(text)]
 
 
-def attestation(cwd, clean=True):
+class NoCarry(ValueError):
+    """The mark cannot be carried to HEAD's tree (NFX-302); the message says which rule failed."""
+
+
+CARRY_SCAN = 500  # first-parent commits `attest` walks back to find the reviewed one
+OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def carry_base(cwd, base):
+    """The base ref a carry-over checks merges against: origin/<base> when given, else the default branch."""
+    try:
+        import git_refs  # same lazy load as trusted_check: only `attest`, --mark and run-check read it
+    except Exception as e:
+        raise NoCarry(f"cannot load git_refs.py next to {SCRIPT}: {e}") from None
+    try:
+        ref = git_refs.branch_ref(git, cwd, base, (GateTimeout,)) if base else git_refs.default_ref(
+            git, cwd, (GateTimeout,))
+    except (ValueError, RuntimeError) as e:
+        raise NoCarry(str(e)) from None
+    if not ref:
+        raise NoCarry("no base branch found (origin/HEAD, origin/main or origin/master); pass --base <branch>")
+    return ref
+
+
+def pr_patch_id(cwd, base, commit):
+    """`git patch-id --verbatim` of the PR's diff at commit: its merge base with base, to commit. NoCarry when the
+    diff is empty (nothing to compare)."""
+    mb = git(["merge-base", base, commit], cwd)
+    diff = git(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", mb, commit], cwd, data=b"")
+    out = git(["patch-id", "--verbatim"], cwd, data=diff).decode("ascii", "replace").split()
+    if not diff or not out:
+        raise NoCarry("the PR diff is empty")
+    return out[0]
+
+
+def carried_commits(cwd, marker, base):
+    """The reviewed commit, after checking that every first-parent commit since it is a clean merge of base.
+
+    A merge counts when it has two parents, its second parent is on base, and its tree is exactly the tree
+    `git merge-tree --write-tree` builds from its parents: no conflict resolution, no edit of its own."""
+    tree, head = marker["tree"], marker.get("head")
+    if head is not None and not (isinstance(head, str) and OID.fullmatch(head)):
+        raise NoCarry("the mark's head is not a commit hash")
+    log = git(["log", "--first-parent", f"-n{CARRY_SCAN}", "--format=%H %T %P", "HEAD"], cwd)
+    for i, line in enumerate(log.splitlines()):
+        commit, ctree, *parents = line.split()
+        if (commit == head) if head else (ctree == tree):
+            if ctree != tree:
+                raise NoCarry("the mark's head commit does not have the reviewed tree")
+            if i == 0:
+                raise NoCarry("HEAD is the reviewed commit")
+            return commit
+        if len(parents) != 2:
+            raise NoCarry(f"commit {commit[:10]} after the review is not a merge of the base branch")
+        try:
+            git(["merge-base", "--is-ancestor", parents[1], base], cwd)
+        except RuntimeError:
+            raise NoCarry(f"merge {commit[:10]} brings in commits that are not on {base} (was it rewritten? "
+                          "`git fetch` first)") from None
+        try:
+            clean = git(["merge-tree", "--write-tree", parents[0], parents[1]], cwd).split()[0]
+        except (RuntimeError, IndexError):
+            raise NoCarry(f"merge {commit[:10]} had conflicts, or this git has no `merge-tree --write-tree` "
+                          "(git 2.38 or newer)") from None
+        if clean != ctree:
+            raise NoCarry(f"merge {commit[:10]} has changes of its own (a conflict resolution or an edit)")
+    raise NoCarry(f"the reviewed commit is not among the last {CARRY_SCAN} first-parent commits of HEAD")
+
+
+def carry_over(cwd, marker, head, base):
+    """The marker carried to HEAD's tree `head` (NFX-302), written to disk. NoCarry with the reason otherwise.
+
+    Valid only for a clean review (no skip) on this branch, when carried_commits holds, the PR diff has the same
+    patch-id as the reviewed commit's, and the trusted check passes on the new tree. A failure leaves the marker."""
+    branch = current_branch(cwd)
+    if marker.get("skipped"):
+        raise NoCarry("a skip mark never carries: no review ran")
+    if marker.get("branch") != branch or marker.get("findings_open") != 0 or not has_check_pass(marker):
+        raise NoCarry("the mark is not a clean review on this branch")
+    ref = carry_base(cwd, base)
+    try:
+        reviewed = carried_commits(cwd, marker, ref)
+        git(["merge-base", "--is-ancestor", git(["merge-base", ref, reviewed], cwd),
+             git(["merge-base", ref, "HEAD"], cwd)], cwd)
+        same = pr_patch_id(cwd, ref, reviewed) == pr_patch_id(cwd, ref, "HEAD")
+    except RuntimeError as e:
+        raise NoCarry(f"git could not compare the histories ({e})") from None
+    if not same:
+        raise NoCarry("the PR diff changed since the review (different patch-id)")
+    try:
+        check, _ = trusted_check(cwd)
+    except Exception as e:
+        raise NoCarry(f"cannot read the check command from {CHECK_FILE}: {e}") from None
+    if not check:
+        raise NoCarry(f"no check command in {CHECK_FILE}")
+    log = git_path(CHECK_LOG, cwd)
+    stamp = valid_stamp(cwd, stamp_fields(head, branch, check))
+    remove_stamp(cwd)
+    if stamp:
+        ok, why = True, ""
+    else:
+        ok, why = run_verified(cwd, check, head, log)
+        remove_stamp(cwd)
+    if not ok:
+        raise NoCarry(f"the check command {why} on the merged tree; see {log}:\n{log_tail(log)}")
+    carried = {**marker, "tree": head, "head": git(["rev-parse", "HEAD"], cwd), "carried_from": marker["tree"],
+               "reviewed_tree": marker.get("reviewed_tree") or marker["tree"],
+               "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "check": {"command": check["command"], "exit": 0, "source": check["source"]}}
+    write_json(git_path("claude-review-ok", cwd), carried)
+    print(f"review mark carried from tree {marker['tree'][:10]} to {head[:10]}: only clean merges of {ref} since "
+          "the review, same PR diff, check passed", file=sys.stderr)
+    carry_via(cwd, marker["tree"], head)
+    return carried
+
+
+def write_json(path, data):
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(path + ".tmp", path)
+
+
+def carry_via(cwd, old, new):
+    """Move a Via pass recorded for the reviewed tree `old` to `new`, under the proof carry_over just made. A Via
+    skip never moves: it is the user's call for one tree. via_pass still judges the moved record as usual."""
+    path = git_path(VIA_OK_FILE, cwd)
+    try:
+        rec = read_record(path)
+    except ValueError:
+        return
+    if rec and rec.get("tree") == old:
+        write_json(path, {**rec, "tree": new, "carried_from": old})
+        print(f"Via pass carried from tree {old[:10]} to {new[:10]}", file=sys.stderr)
+
+
+def attestation(cwd, clean=True, carry=False, base=None):
     """The lines `attest` prints, as a list. ValueError (or OSError, KeyError, RuntimeError) when there is none.
 
     Same validity rule as check_repo, plus a clean tree (NFX-85): the working tree equals HEAD and the mark's
     tree is that tree, it was recorded on the checked-out branch, and the review is clean (0 open findings)
     or skipped with a reason. clean=False drops only the working-tree rule: the lines for a reviewed HEAD
-    while, say, an untracked body file sits in the tree.
+    while, say, an untracked body file sits in the tree. carry=True (`attest` only, never the hook) first
+    carries a mark for older code over clean merges of the base branch (carry_over, NFX-302).
     """
     with open(git_path("claude-review-ok", cwd), encoding="utf-8") as f:
         marker = json.load(f)
@@ -1145,6 +1285,12 @@ def attestation(cwd, clean=True):
     dirty = once(worktree_tree, cwd) != head
     if dirty and (clean or tree != head):
         raise Dirty(head)
+    if tree != head and carry:
+        try:
+            marker = carry_over(cwd, marker, head, base)
+        except NoCarry as e:
+            raise ValueError(f"the review mark is for other code, and it cannot carry over: {e}") from None
+        tree = marker["tree"]
     if tree != head:
         raise ValueError("the review mark is for other code")
     branch = current_branch(cwd)
@@ -1173,10 +1319,15 @@ def attestation(cwd, clean=True):
     return lines
 
 
-def attest(cwd):
-    """Print the `attestation` lines and exit 0, else exit 2 with nothing on stdout."""
+def attest(cwd, argv=()):
+    """Print the `attestation` lines and exit 0, else exit 2 with nothing on stdout. `--base BRANCH` names the PR
+    base a carry-over checks merges against (default: the default branch)."""
+    base = option(list(argv), "--base")
+    if "--base" in argv and not base:
+        print("Usage: review-gate.py attest [--base BRANCH]", file=sys.stderr)
+        return 2
     try:
-        lines = attestation(cwd)
+        lines = attestation(cwd, carry=True, base=base)
     except NO_ATTESTATION as e:
         hint = ("" if isinstance(e, Dirty) else " Run `/via check` first." if isinstance(e, ViaMissing)
                 else " The gate cannot tell whether the diff touches UI: fix tier.py or the base branch (`git remote "
@@ -1988,7 +2139,7 @@ if __name__ == "__main__":
             sys.exit(2)
         sys.exit(marker_hash(os.getcwd()))
     if sys.argv[1:2] == ["attest"]:
-        sys.exit(attest(os.getcwd()))
+        sys.exit(attest(os.getcwd(), sys.argv[2:]))
     if sys.argv[1:2] == ["run-check"]:
         sys.exit(run_check_ref(sys.argv))
     if sys.argv[1:2] == ["verify-attestation"]:

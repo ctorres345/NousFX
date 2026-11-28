@@ -364,7 +364,27 @@ CI: git rev-parse HEAD^{tree} == hash in the line? ◄────────�
 1. Finish the code and run the review loop. It records the mark.
 2. Commit everything, then run `python3 -B claude/hooks/review-gate.py attest`. It prints the `Review-Gate:` line (plus a `Review-Tier:` line when the mark has a tier) and exits 0 only when the working tree equals HEAD and a clean mark (or a recorded skip) covers it. Otherwise it exits 2 and prints nothing on stdout.
 3. Paste the lines into the PR body, each on its own line. The local gate blocks `gh pr create` without them (PR body check above). For CI, a commit trailer on the last commit works too.
-4. Any later change to the tree (a new commit, an amended file) changes the hash. Run the review again, run `attest` again, edit the body.
+4. Any later change to the tree (a new commit, an amended file) changes the hash. Run the review again, run `attest` again, edit the body. The one exception is updating the PR from its base (below).
+
+**Updating a PR from its base (NFX-302).** `gh pr update-branch` or `git merge origin/main` changes the tree without changing what the PR does. After that, `attest` carries the mark to the new tree with no new review, but only when all of these hold:
+
+```
+reviewed commit C ──► merge of base ──► … ──► HEAD
+attest: every first-parent commit after C is a two-parent merge
+        ├─ second parent is on the base ref (`merge-base --is-ancestor`), the old merge base is under the new one
+        ├─ merge tree == `git merge-tree --write-tree p1 p2` (clean: no conflict resolution, no edit of its own)
+        ├─ `git patch-id --verbatim` of merge-base..C == of merge-base..HEAD (the PR diff is unchanged)
+        └─ the trusted check passes on HEAD's tree (a valid `run-check --stamp` counts)
+      ──► marker: tree=HEAD tree, head, carried_from, reviewed_tree ──► print the lines as usual
+```
+
+- C is the mark's `head` (recorded by `--mark` when the working tree equals HEAD). For an older mark without it, C is the newest first-parent commit with the marked tree.
+- The base is the default branch (`git_refs.default_ref`). For a PR on another base, run `attest --base <branch>`. Nothing is fetched: after `gh pr update-branch`, run `git pull` (and `git fetch` if needed) so the merge and the base are both local.
+- Anything else falls back to "run the review loop": a commit of my own after the review, a merge from another branch, a rewritten base, a conflict resolution, a merge with an extra edit, a clean merge where main changed lines right next to the PR's change (the patch-id differs), git older than 2.38, or a shallow history that hides C. A failed check or any refusal leaves the marker as it was.
+- A skip mark never carries (no review ran), and neither does a mark with open findings or on another branch.
+- A `/via check` pass for the reviewed tree moves with the mark (`carried_from` in `via-check-ok`). A Via skip does not: it was my call for one tree.
+- Only `attest` carries. The PR create hook, the pre-push hook and CI judge the marker as before. CI sees a normal `Review-Gate:` line for the new tree, so I still edit the PR body with the new lines.
+- Not covered: the stale-workflow trap (PAP-90), where CI runs main's new check command with the PR's old workflow. The PR fails until it is updated, and then this carry covers the update.
 
 Line formats:
 
