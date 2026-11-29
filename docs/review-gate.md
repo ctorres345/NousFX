@@ -369,21 +369,24 @@ CI: git rev-parse HEAD^{tree} == hash in the line? ◄────────�
 **Updating a PR from its base (NFX-302).** `gh pr update-branch` or `git merge origin/main` changes the tree without changing what the PR does. After that, `attest` carries the mark to the new tree with no new review, but only when all of these hold:
 
 ```
+--mark: records base (ref) and base_mb (its merge base with HEAD), fixed at review time
 reviewed commit C ──► merge of base ──► … ──► HEAD
 attest: every first-parent commit after C is a two-parent merge
-        ├─ second parent is on the base ref (`merge-base --is-ancestor`), the old merge base is under the new one
+        ├─ second parent is on the recorded base; base_mb is still under the base, C and the new merge base
         ├─ merge tree == `git merge-tree --write-tree p1 p2` (clean: no conflict resolution, no edit of its own)
-        ├─ `git patch-id --verbatim` of merge-base..C == of merge-base..HEAD (the PR diff is unchanged)
+        ├─ hash of the base_mb..C diff == hash of the new merge base..HEAD diff (the PR diff is unchanged)
         └─ the trusted check passes on HEAD's tree (a valid `run-check --stamp` counts)
       ──► marker: tree=HEAD tree, head, carried_from, reviewed_tree ──► print the lines as usual
 ```
 
 - C is the mark's `head` (recorded by `--mark` when the working tree equals HEAD). For an older mark without it, C is the newest first-parent commit with the marked tree.
-- The base is the default branch (`git_refs.default_ref`). For a PR on another base, run `attest --base <branch>`. Nothing is fetched: after `gh pr update-branch`, run `git pull` (and `git fetch` if needed) so the merge and the base are both local.
-- Anything else falls back to "run the review loop": a commit of my own after the review, a merge from another branch, a rewritten base, a conflict resolution, a merge with an extra edit, a clean merge where main changed lines right next to the PR's change (the patch-id differs), git older than 2.38, or a shallow history that hides C. A failed check or any refusal leaves the marker as it was.
+- The base is fixed when the review is recorded: the default branch (`git_refs.default_ref`), or `--mark --base <branch>` for a PR on another base (a stacked PR). `attest` takes no options, so the branch cannot pick a friendlier base after the review. A mark made before NFX-302 records no base and never carries. Nothing is fetched: after `gh pr update-branch`, run `git pull` (and `git fetch` if needed) so the merge and the base are both local.
+- Anything else falls back to "run the review loop": a commit of my own after the review, a merge from any branch other than the recorded base, a base rewritten under the PR or after the merge, a conflict resolution, a merge with an extra edit, a clean merge where main changed lines right next to the PR's change (the PR diff differs), git older than 2.38, or a shallow history that hides C. A failed check or any refusal leaves the marker as it was.
+- The hash is `pr_diff_hash`: git's own `diff-tree` bytes in a pinned format, minus hunk positions and text files' blob ids. I dropped `git patch-id` (design A named it) because review found five ways it skips part of a diff: git config, blank context lines, gitlinks, entries after a binary, and text after a NUL.
 - A skip mark never carries (no review ran), and neither does a mark with open findings or on another branch.
 - A `/via check` pass for the reviewed tree moves with the mark (`carried_from` in `via-check-ok`). A Via skip does not: it was my call for one tree.
 - Only `attest` carries. The PR create hook, the pre-push hook and CI judge the marker as before. CI sees a normal `Review-Gate:` line for the new tree, so I still edit the PR body with the new lines.
+- The carry trusts the local base ref and the `--mark --base` branch. Moving `refs/remotes/origin/<base>` by hand, or naming a branch that is not the PR's real base, lets other code ride along. I treat the first like editing the marker (forging, outside what the gate guards). The second can be a mistake, so `--base` is only for PRs on another base. Leaving it out there is the same mistake: the mark records the default branch, because the review loop never passes `--base`. `--mark` prints the base it recorded, and refuses the PR's own branch. A CI recheck against the PR's real base would close both; it is not built yet.
 - Not covered: the stale-workflow trap (PAP-90), where CI runs main's new check command with the PR's old workflow. The PR fails until it is updated, and then this carry covers the update.
 
 Line formats:
