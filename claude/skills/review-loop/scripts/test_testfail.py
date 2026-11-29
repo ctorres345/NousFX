@@ -646,6 +646,128 @@ class DefaultTestNames(unittest.TestCase):
         self.assertFalse(testfail.is_test("core/fs/src/test/kotlin/FooTest.kt", ["specs/*_spec.py"]))
 
 
+FLUTTER_REPO = "/tmp/testfail-ab12cd/repo/"
+FLUTTER_SEVEN_FAILURES = """\
+00:00 +21 ~1: {r}test/unlocks_test.dart: rewards next reward and how many more
+00:02 +75 ~1 -1: {r}test/home_cards_test.dart: locked hero hints show in full at 320 pt, text 2.0x (Brightness.light) [E]
+  Test failed. See exception logs above.
+  The test description was: locked hero hints show in full at 320 pt, text 2.0x (Brightness.light)
+00:02 +82 ~1 -2: {r}test/home_cards_test.dart: locked hero hints show in full at 360 pt, text 2.0x (Brightness.light) [E]
+00:02 +88 ~1 -3: {r}test/home_cards_test.dart: locked hero hints show in full at 412 pt, text 2.0x (Brightness.light) [E]
+00:03 +90 ~1 -4: {r}test/home_cards_test.dart: locked hero hints show in full at 360 pt, text 1.3x (Brightness.light) [E]
+00:03 +93 ~1 -5: {r}test/home_cards_test.dart: locked hero hints show in full at 320 pt, text 2.0x (Brightness.dark) [E]
+00:03 +102 ~1 -6: {r}test/home_cards_test.dart: an open Today's picture beside a locked Time Attack grows with it at text 2.0x [E]
+00:04 +115 ~1 -7: {r}test/home_cards_test.dart: closing the Fresh paint card slides the cards below up over several frames [E]
+00:10 +405 ~1 -7: {r}test/photo_frames_test.dart: frame picker tapping Wood picks it
+00:10 +406 ~1 -7: Some tests failed.
+
+Failing tests:
+  {r}test/home_cards_test.dart: an open Today's picture beside a locked Time Attack grows with it at text 2.0x
+  {r}test/home_cards_test.dart: closing the Fresh paint card slides the cards below up over several frames
+  {r}test/home_cards_test.dart: locked hero hints show in full at 320 pt, text 2.0x (Brightness.dark)
+  {r}test/home_cards_test.dart: locked hero hints show in full at 320 pt, text 2.0x (Brightness.light)
+  ... and 3 more
+""".format(r=FLUTTER_REPO)
+FLUTTER_SEVEN_NAMES = ["test/home_cards_test.dart: " + name for name in (
+    "locked hero hints show in full at 320 pt, text 2.0x (Brightness.light)",
+    "locked hero hints show in full at 360 pt, text 2.0x (Brightness.light)",
+    "locked hero hints show in full at 412 pt, text 2.0x (Brightness.light)",
+    "locked hero hints show in full at 360 pt, text 1.3x (Brightness.light)",
+    "locked hero hints show in full at 320 pt, text 2.0x (Brightness.dark)",
+    "an open Today's picture beside a locked Time Attack grows with it at text 2.0x",
+    "closing the Fresh paint card slides the cards below up over several frames")]
+FLUTTER_ONE_OF_TWO_FILES_DOES_NOT_COMPILE = """\
+00:00 +0: loading {r}test/broken_test.dart
+test/broken_test.dart:2:55: Error: Undefined name 'missingName'.
+void main() {{ test('uses a missing name', () {{ expect(missingName, 1); }}); }}
+                                                      ^^^^^^^^^^^
+00:00 +0 -1: loading {r}test/broken_test.dart [E]
+  Failed to load "{r}test/broken_test.dart":
+  Compilation failed for testPath={r}test/broken_test.dart: test/broken_test.dart:2:55: Error: Undefined name 'missingName'.
+  void main() {{ test('uses a missing name', () {{ expect(missingName, 1); }}); }}
+  Error: The Dart compiler exited unexpectedly.
+  package:flutter_tools/src/base/common.dart 34:3  throwToolExit
+00:00 +0 -1: {r}test/fine_test.dart: adds
+00:00 +1 -1: Some tests failed.
+
+Failing tests:
+  {r}test/broken_test.dart: loading {r}test/broken_test.dart
+""".format(r=FLUTTER_REPO)
+FLUTTER_ONE_FILE_WITHOUT_PATHS = """\
+00:00 +0: adds
+00:00 +0 -1: adds [E]
+  Expected: <3>
+  test/one_test.dart 2:33                             main.<fn>
+00:00 +1 -1: Some tests failed.
+
+Failing tests:
+  {r}test/one_test.dart: adds
+""".format(r=FLUTTER_REPO)
+
+
+class FlutterFailures(unittest.TestCase):
+    """The default pattern on `flutter test` output."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, HERE)
+        import testfail
+        cls.testfail = testfail
+        cls.pattern = re.compile(testfail.DEFAULT_PATTERN, re.M)
+
+    def names(self, text):
+        return self.testfail.failing_names(text, self.pattern)
+
+    def verdict_of(self, passing, restored):
+        setup = self.testfail.Setup("", {}, None, self.pattern, "", "", "", {})
+        with tempfile.TemporaryDirectory() as d:
+            logs = [os.path.join(d, n) for n in ("with-change.log", "restored.log")]
+            for path, text in zip(logs, (passing, restored)):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            return self.testfail.verdict_from_logs(setup, [], *logs)[:2]
+
+    def test_seven_failing_tests_are_named_once_each(self):
+        self.assertEqual(self.names(FLUTTER_SEVEN_FAILURES), FLUTTER_SEVEN_NAMES)
+        self.assertEqual(self.verdict_of("00:09 +500: All tests passed!\n", FLUTTER_SEVEN_FAILURES),
+                         ("yes", FLUTTER_SEVEN_NAMES))
+
+    def test_a_compile_error_is_a_build(self):
+        self.assertEqual(self.verdict_of("", FLUTTER_ONE_OF_TWO_FILES_DOES_NOT_COMPILE), ("build", []))
+
+    def test_one_test_file_is_named_from_the_summary(self):
+        self.assertEqual(self.names(FLUTTER_ONE_FILE_WITHOUT_PATHS), ["test/one_test.dart: adds"])
+
+    def test_a_failure_the_passing_run_also_prints_is_a_build(self):
+        self.assertEqual(self.verdict_of(FLUTTER_SEVEN_FAILURES, FLUTTER_SEVEN_FAILURES), ("build", []))
+
+    def test_lines_that_are_not_failures_do_not_match(self):
+        for text in (f"00:01 +5: {FLUTTER_REPO}test/a_test.dart: passes",
+                     f"00:01 +5 ~1 -2: {FLUTTER_REPO}test/a_test.dart: passes after a failure",
+                     f"00:01 +0 -1: {FLUTTER_REPO}test/a_test.dart: hangs - did not complete [E]",
+                     f"  {FLUTTER_REPO}test/a_test.dart: hangs (did not complete)",
+                     f"  {FLUTTER_REPO}test/a_test.dart: loading {FLUTTER_REPO}test/a_test.dart",
+                     "  ... and 3 more",
+                     "  error \u2022 Undefined name 'q' \u2022 test/a_test.dart:12:5 \u2022 undefined_identifier",
+                     "  test/a_test.dart 2:33                             main.<fn>"):
+            with self.subTest(text=text):
+                self.assertEqual(self.names(text), [])
+
+    def test_other_names_and_paths(self):
+        for line, want in (
+                (f"00:01 +0 -1: {FLUTTER_REPO}test/a_test.dart: loading screen shows a spinner [E]",
+                 "test/a_test.dart: loading screen shows a spinner"),
+                (f"00:01 +0 -1: {FLUTTER_REPO}test/a_test.dart: group: a name with: colons [E]",
+                 "test/a_test.dart: group: a name with: colons"),
+                (f"  {FLUTTER_REPO}test/game_test.dart: game the Classics PNGs are the converter build pinned for PAP-92",
+                 "test/game_test.dart: game the Classics PNGs are the converter build pinned for PAP-92"),
+                (f"  {FLUTTER_REPO}packages/b/test/a_test.dart: adds", "packages/b/test/a_test.dart: adds"),
+                ("  C:\\Temp\\testfail-ab12cd\\repo\\test\\a_test.dart: adds", "test\\a_test.dart: adds"),
+                ("  /home/me/app/test/a_test.dart: adds", "/home/me/app/test/a_test.dart: adds")):
+            with self.subTest(line=line):
+                self.assertEqual(self.names(line), [want])
+
+
 class ImportCauses(Base):
     """NFX-222: a restored run that dies importing a file the change added names that file."""
 
