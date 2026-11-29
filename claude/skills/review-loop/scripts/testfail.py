@@ -35,7 +35,8 @@ reads it (the default branch's copy when it has one):
                                 (src/test*/, src/androidTest*/, src/*Test/), or a *Test.* / *Tests.* name outside
                                 src/main/, src/*Main/ and src/testFixtures/
     failure_pattern = "regex"   matched per line against the restored run's output; group 1 (or the whole match) is a
-                                failing test's name; default covers unittest, pytest, go, cargo and Gradle
+                                failing test's name; default covers unittest, pytest, go, cargo,
+                                Gradle and Flutter
 
 A finished run writes a signed stamp in the git dir (claude-testfail-pass) binding tree, branch, base, check and
 config. `attest` never runs anything: it prints the same line, with run's exit code, for a stamp that matches the
@@ -66,12 +67,22 @@ KIND = "testfail"
 MAX_NAMED = 20
 TAIL_LINES = 20
 RESTORE_BATCH = 100  # paths per git command, so the command line stays short on Windows
+CLONE_PARENT_PREFIX = "testfail-"
+CLONE_DIR = "repo"
+FLUTTER_CLONE_PATH = r"(?=/|[A-Za-z]:[\\/])(?:.*[\\/]" + CLONE_PARENT_PREFIX + r"[^\\/]+[\\/]" + CLONE_DIR + r"[\\/])?"
+FLUTTER_NOT_A_LOAD_FAILURE = r"(?!loading .*_test\.dart(?: |$))"
+FLUTTER_TEST = FLUTTER_CLONE_PATH + r"(.*?_test\.dart: " + FLUTTER_NOT_A_LOAD_FAILURE + r".+?)"
+# The summary lists 4 tests when more than 5 fail, and [E] lines have no path when one file runs, so both are read.
+FLUTTER_PROGRESS_FAILURE = r"^\d+:\d\d \+\d+(?: ~\d+)?(?: -\d+)?: " + FLUTTER_TEST + r"(?<! - did not complete) \[E\]$"
+FLUTTER_SUMMARY_FAILURE = r"^  " + FLUTTER_TEST + r"(?<! \(did not complete\))$"
 DEFAULT_PATTERN = "|".join([
     r"^(?:FAIL|ERROR): (\S+ \((?!unittest\.loader)[^)]*\))",  # unittest; _FailedTest is an import error, not a test
     r"^FAILED (\S+::\S+)",                                    # pytest (not unittest's "FAILED (errors=1)")
     r"^--- FAIL: (\S+)",                                       # go
     r"^test (\S+) \.\.\. FAILED$",                             # cargo
     r"^(\S.* > \S.*) FAILED$",                                 # Gradle
+    FLUTTER_PROGRESS_FAILURE,
+    FLUTTER_SUMMARY_FAILURE,
 ])
 # Python's import errors, found anywhere in a line (pytest prefixes them with "E   "): the missing module, or the name
 # a `from pkg import n` could not find, read as the module pkg.n (NFX-222).
@@ -516,8 +527,8 @@ def run_in_copy(gate, s, restore):
     with-change run is skipped: source is "stamp". When it fails, the with-change run still runs, after it (source
     "fallback"): the stamp's pass was in the working tree and left no log, and that run is both the clone's
     baseline-fail check and the passing log the names are filtered against. Without a stamp, source is "clone"."""
-    scratch = tempfile.mkdtemp(prefix="testfail-")
-    copy = os.path.join(scratch, "repo")
+    scratch = tempfile.mkdtemp(prefix=CLONE_PARENT_PREFIX)
+    copy = os.path.join(scratch, CLONE_DIR)
     log1, log2 = os.path.join(scratch, "with-change.log"), os.path.join(scratch, "restored.log")
     nohooks = os.path.join(scratch, "no-hooks")
     os.mkdir(nohooks)
