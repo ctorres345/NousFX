@@ -39,6 +39,9 @@ class Fixture(Base):
         self.agy_mcp = os.path.join(self.plugin, "mcp_config.json")
         self.claude_json = os.path.join(self.home, ".claude.json")
 
+    def sync(self, *args, repo=None, env=None):
+        return super().sync(*args, repo=repo, env={"NOUSFX_AGY_VERSION": "1.5.20", **(env or {})})
+
     def ok(self, *args):
         r = self.sync(*args)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
@@ -50,8 +53,11 @@ class AgyGate(Fixture):
         r = self.ok("--tools", "claude,agy")
         self.assertIn("agy gate self-test passed", r.stdout)
         for rel in ("hooks.json", os.path.join("hooks", "agy_gate.py"), os.path.join("hooks", "review-gate.py"),
-                    os.path.join("hooks", "pr_create_parser.py")):
+                    os.path.join("hooks", "pr_create_parser.py"), os.path.join("hooks", "nousfx-drift.py")):
             self.assertTrue(os.path.isfile(os.path.join(self.plugin, rel)), rel)
+        hooks_cfg = jload(os.path.join(self.plugin, "hooks.json"))
+        drift_cmd = hooks_cfg["nousfx-drift"]["SessionStart"][0]["command"]
+        self.assertIn("--tools claude,agy --format agy", drift_cmd)
         self.assertIn("nothing to change", self.ok("--tools", "claude,agy").stdout)
         self.assertEqual(self.sync("--tools", "claude,agy", "--check").returncode, 0)
 
@@ -180,6 +186,8 @@ class Tools(Fixture):
         self.ok("--tools", "agy")
         self.assertTrue(os.path.isdir(self.plugin))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".claude")))
+        drift_cmd = jload(os.path.join(self.plugin, "hooks.json"))["nousfx-drift"]["SessionStart"][0]["command"]
+        self.assertIn("--tools agy --format agy", drift_cmd)
         self.assertEqual(self.sync("--tools", "agy", "--check").returncode, 0)
 
 

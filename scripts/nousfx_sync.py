@@ -66,11 +66,11 @@ import nousfx_skills
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE_BUDGET, GATE_TIMEOUT = nousfx_agy.GATE_BUDGET, nousfx_agy.GATE_TIMEOUT  # one budget for every gate hook
 HOOK_FILES = nousfx_agy.GATE_FILES  # the gate and its parser: the same pair goes to Claude and to agy
-DRIFT_HOOK = "nousfx-drift.py"  # Claude only: agy has no session-start event, so its rules carry a line instead
+DRIFT_HOOK = nousfx_agy.DRIFT_FILE  # copied to Claude and agy (SessionStart, NFX-317)
 TESTFAIL_HOOK = "testfail-running.py"  # Claude only: agy's matcher is run_command, so it has no Edit/Write event (NFX-271)
 TESTFAIL_MATCHER = "Edit|Write|NotebookEdit"
 CLAUDE_HOOK_FILES = HOOK_FILES + nousfx_agy.MARK_FILES + (DRIFT_HOOK, TESTFAIL_HOOK)  # git_refs.py: --mark needs it (NFX-108)
-DRIFT_TIMEOUT = 5  # seconds; the hook keeps its own 2 s budget and skips quietly past it
+DRIFT_TIMEOUT = nousfx_agy.DRIFT_TIMEOUT  # seconds; the hook keeps its own 2 s budget and skips quietly past it
 TESTFAIL_TIMEOUT = DRIFT_TIMEOUT
 MATCHER = "Bash|PowerShell|mcp__.*create_pull_request"
 TOOLS = nousfx_mcp.TOOLS
@@ -366,7 +366,7 @@ def plan(repo, home, state, platform, tools=("claude",), project=None, yes_repla
         if "agy" in tools:
             win = is_windows(platform)
             wanted.update(nousfx_agy.plan_agy(repo, home, state, SyncError, interpreter(win), native_for(win),
-                                              prefix))
+                                              prefix, tools=sorted(tools, key=TOOLS.index)))
         wanted.update(nousfx_mcp.plan_mcp(repo, home, state, tools, SyncError, SECRET_PATTERNS))
     # Folders the user may legitimately link (dotfiles) are not checked; sync's own files and folders are.
     skip = {os.path.join(home, ".claude"), home, state} | ({project} if project else set())
@@ -786,6 +786,7 @@ def main(argv=None):
                 self_test(os.path.join(home, ".claude", "hooks", "review-gate.py"))
                 print("hook self-test passed")
             if "agy" in tools and not project:
+                nousfx_agy.detect_agy_version(state=state, write_cache=True)
                 nousfx_agy.self_test(nousfx_agy.plugin_dir(home), SyncError)
                 print("agy gate self-test passed")
         if not pending:

@@ -378,5 +378,57 @@ class Behind(DriftBase):
         self.assertFalse(os.path.exists(self.mark))
 
 
+class AgyFormat(DriftBase):
+    def setUp(self):
+        super().setUp()
+        root = os.path.dirname(HERE)
+        write(os.path.join(self.repo, "harness", "overlays", "agy.overlay.md"),
+              read(os.path.join(root, "harness", "overlays", "agy.overlay.md")))
+        write(os.path.join(self.repo, "harness", "agy", "agy_gate.py"),
+              read(os.path.join(root, "harness", "agy", "agy_gate.py")))
+        self.assertEqual(self.sync("--tools", "claude,agy", env={"NOUSFX_AGY_VERSION": "1.5.20"}).returncode, 0)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "agy")
+
+    def run_agy(self, *extra, tools="claude,agy"):
+        return self.run_hook("--format", "agy", *extra, tools=tools,
+                             env={**os.environ, "NOUSFX_AGY_VERSION": "1.5.20"})
+
+    def test_drift_emits_inject_steps_single_line(self):
+        self.drift()
+        r = self.run_agy(tools="claude,agy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.strip()
+        self.assertEqual(len(out.splitlines()), 1, r.stdout)
+        data = json.loads(out)
+        self.assertEqual(list(data), ["injectSteps"])
+        msg = data["injectSteps"][0]["systemMessage"]
+        self.assertEqual(list(msg), ["systemMessage"])
+        self.assertIn("out of date", msg["systemMessage"])
+        self.assertIn("--tools claude,agy", msg["systemMessage"])
+
+    def test_clean_error_and_timeout_emit_nothing(self):
+        r = self.run_agy()
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        write(os.path.join(self.repo, "scripts", "nousfx_sync.py"), "raise RuntimeError('boom')\n")
+        r = self.run_agy()
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        write(os.path.join(self.repo, "scripts", "nousfx_sync.py"), "import time\ntime.sleep(30)\n")
+        r = self.run_agy()
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_feature_branch_emits_user_markdown_only(self):
+        git(self.repo, "checkout", "-q", "-b", "cesar/NFX-317")
+        r = self.run_agy()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.strip()
+        self.assertEqual(len(out.splitlines()), 1, r.stdout)
+        data = json.loads(out)
+        msg = data["injectSteps"][0]["systemMessage"]
+        self.assertEqual(msg["systemMessage"], "")
+        self.assertIn("skipped", msg["metadata"]["user_markdown"])
+        self.assertIn("cesar/NFX-317", msg["metadata"]["user_markdown"])
+
+
 if __name__ == "__main__":
     unittest.main()

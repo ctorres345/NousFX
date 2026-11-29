@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         write(os.path.join(self.state, "local.toml"), '[branch]\nprefix = "ana"\n')  # no git user.name lookup
         for rel in ("AGENTS.md", os.path.join("overlays", "agy.overlay.md"), os.path.join("agy", "agy_gate.py")):
             write(os.path.join(self.repo, "harness", rel), read(os.path.join(ROOT, "harness", rel)))
-        for name in (*agy.GATE_FILES, *agy.MARK_FILES):
+        for name in (*agy.GATE_FILES, *agy.MARK_FILES, agy.DRIFT_FILE):
             write(os.path.join(self.repo, "claude", "hooks", name), read(os.path.join(ROOT, "claude", "hooks", name)))
 
     def src(self, *rel):
@@ -48,7 +48,8 @@ class Rules(Base):
         base = os.path.join(self.home, ".gemini", "config", "plugins", "nousfx")
         self.assertEqual(sorted(out), sorted(os.path.join(base, *rel) for rel in (
             ("plugin.json",), ("rules", "AGENTS.md"), ("hooks.json",), ("hooks", "agy_gate.py"),
-            ("hooks", "review-gate.py"), ("hooks", "pr_create_parser.py"), ("hooks", "git_refs.py"))))
+            ("hooks", "review-gate.py"), ("hooks", "pr_create_parser.py"), ("hooks", "git_refs.py"),
+            ("hooks", "nousfx-drift.py"))))
         self.assertIn('"name": "nousfx"', out[os.path.join(base, "plugin.json")])
         self.assertTrue(out[os.path.join(base, "plugin.json")].endswith("\n"))
 
@@ -65,9 +66,14 @@ class Rules(Base):
         self.assertEqual(pos, sorted(pos))
 
     def test_overlay_gets_the_clone_path_and_no_placeholder_is_left(self):
-        text = self.rules()
-        self.assertIn(f'"{self.repo}/scripts/nousfx_sync.py" --check --summary --tools agy', text)
-        self.assertNotIn(agy.REPO_PLACEHOLDER, text)
+        modern = agy.plan_agy(self.repo, self.home, self.state, SyncError, agy_version=lambda: (1, 5, 18))[
+            os.path.join(agy.plugin_dir(self.home), "rules", "AGENTS.md")]
+        self.assertNotIn("agy has no session-start hook", modern)
+        self.assertNotIn(agy.REPO_PLACEHOLDER, modern)
+        old = agy.plan_agy(self.repo, self.home, self.state, SyncError, agy_version=lambda: (1, 5, 0))[
+            os.path.join(agy.plugin_dir(self.home), "rules", "AGENTS.md")]
+        self.assertIn(f'"{self.repo}/scripts/nousfx_sync.py" --check --summary --tools agy', old)
+        self.assertNotIn(agy.REPO_PLACEHOLDER, old)
 
     def test_placeholder_in_a_local_file_is_left_alone(self):
         write(os.path.join(self.state, "local.md"), "keep {{NOUSFX_REPO}} as typed\n")
@@ -110,8 +116,7 @@ class Hooks(Base):
     def test_hooks_json_runs_the_adapter_from_the_plugin_folder(self):
         base = agy.plugin_dir(self.home)
         cfg = json.loads(self.plan()[os.path.join(base, "hooks.json")])
-        (name, events), = cfg.items()
-        (entry,) = events["PreToolUse"]
+        (entry,) = cfg["nousfx-review-gate"]["PreToolUse"]
         self.assertEqual(entry["matcher"], "run_command|.*create_pull_request")
         (hook,) = entry["hooks"]
         self.assertEqual(hook["type"], "command")
@@ -126,8 +131,59 @@ class Hooks(Base):
     def test_command_uses_the_given_interpreter_and_path(self):
         out = self.plan(python="python", native=lambda p: p.replace(os.sep, "/") + ".x")
         cfg = json.loads(out[os.path.join(agy.plugin_dir(self.home), "hooks.json")])
-        command = cfg[next(iter(cfg))]["PreToolUse"][0]["hooks"][0]["command"]
+        command = cfg["nousfx-review-gate"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertTrue(command.startswith('python -I -B "') and 'agy_gate.py.x" --budget 55 --expect ' in command, command)
+        drift_cmd = cfg["nousfx-drift"]["SessionStart"][0]["command"]
+        self.assertTrue(drift_cmd.startswith('python -I -B "') and 'nousfx-drift.py.x"' in drift_cmd, drift_cmd)
+        self.assertIn(f'--repo "{self.repo.replace(os.sep, "/")}.x"', drift_cmd)
+
+    def test_session_start_handler_and_drift_file_copied(self):
+        base = agy.plugin_dir(self.home)
+        out = self.plan(tools=("claude", "agy"), agy_version=lambda: (1, 5, 18))
+        drift_dest = os.path.join(base, "hooks", agy.DRIFT_FILE)
+        self.assertEqual(out[drift_dest], read(os.path.join(self.repo, "claude", "hooks", agy.DRIFT_FILE)))
+        cfg = json.loads(out[os.path.join(base, "hooks.json")])
+        (hook,) = cfg["nousfx-drift"]["SessionStart"]
+        self.assertEqual(hook["type"], "command")
+        self.assertEqual(hook["timeout"], agy.DRIFT_TIMEOUT)
+        self.assertEqual(
+            hook["command"],
+            f'python3 -I -B "{drift_dest}" --repo "{self.repo}" --tools claude,agy --format agy',
+        )
+
+    def test_session_start_omitted_on_old_agy_and_overlay_keeps_manual_line(self):
+        base = agy.plugin_dir(self.home)
+        out = self.plan(agy_version=lambda: (1, 5, 0))
+        self.assertNotIn(os.path.join(base, "hooks", agy.DRIFT_FILE), out)
+        cfg = json.loads(out[os.path.join(base, "hooks.json")])
+        self.assertNotIn("nousfx-drift", cfg)
+        rules = out[os.path.join(base, "rules", "AGENTS.md")]
+        self.assertIn("agy has no session-start hook", rules)
+        self.assertIn(f'"{self.repo}/scripts/nousfx_sync.py" --check --summary --tools agy', rules)
+
+    def test_session_start_enabled_when_agy_not_on_path(self):
+        from unittest import mock
+        with mock.patch("nousfx_agy.subprocess.run", side_effect=FileNotFoundError("no agy")):
+            self.assertIsNone(agy.detect_agy_version())
+            self.assertTrue(agy.supports_session_start())
+            out = self.plan()
+        base = agy.plugin_dir(self.home)
+        self.assertIn(os.path.join(base, "hooks", agy.DRIFT_FILE), out)
+        cfg = json.loads(out[os.path.join(base, "hooks.json")])
+        self.assertIn("nousfx-drift", cfg)
+
+    def test_session_start_missing_drift_source_raises_code_2(self):
+        path = os.path.join(self.repo, "claude", "hooks", agy.DRIFT_FILE)
+        os.remove(path)
+        with self.assertRaises(SyncError) as cm:
+            self.plan(agy_version=lambda: (1, 5, 18))
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_session_start_parse_agy_version(self):
+        self.assertEqual(agy.parse_agy_version("agy 1.5.18 (abcdef)"), (1, 5, 18))
+        self.assertEqual(agy.parse_agy_version("1.5.0\n"), (1, 5, 0))
+        self.assertIsNone(agy.parse_agy_version(""))
+        self.assertIsNone(agy.parse_agy_version("unknown"))
 
     def test_hook_files_are_copies_of_the_sources(self):
         out = self.plan()
