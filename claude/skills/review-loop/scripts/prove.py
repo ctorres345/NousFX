@@ -340,6 +340,16 @@ def base_commit(cwd, base):
         raise Refused(f"--base {base} is not a commit here") from None
 
 
+def log_tail(path, lines=3):
+    """The last lines of a proof's output, indented under its status line: why a base run failed (NFX-327)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            tail = [ln.rstrip() for ln in f.read().splitlines() if ln.strip()][-lines:]
+    except OSError:
+        return ""
+    return "".join(f"\n      | {ln[:200]}" for ln in tail)
+
+
 def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout, lines=None):
     """[(n, flagged, text)] for each proof `run` runs, numbered as `run` numbers them, from a temporary clone that is
     always removed (NFX-213). First every proof runs at the base: a pass there is flagged, a timeout is unknown, never
@@ -361,6 +371,7 @@ def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout, lines=N
         head = git(["rev-parse", "HEAD"], cwd).strip()
         git(["clone", "-q", "--shared", "--no-checkout", git(["rev-parse", "--show-toplevel"], cwd).strip(), copy],
             scratch, quiet)
+        git(["remote", "remove", "origin"], copy, quiet)  # a proof run here must not reach the real repo (NFX-327)
 
         def fresh_checkout(commit, files=None):
             git(["checkout", "-q", "-f", "-B", branch, commit], copy, quiet)
@@ -372,7 +383,7 @@ def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout, lines=N
             at = f" (line {lines[i - 1]})" if lines else ""
             if kind == "guard":
                 statuses[i] = (False, "guard, not checked at the base")
-            elif command == suite:
+            elif command == suite and tree is not None:
                 statuses[i] = (False, "the [check] command, not run at the base")
             else:
                 print(f"  base run, proof {i}{at}: {command}", flush=True)
@@ -384,7 +395,7 @@ def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout, lines=N
                 elif why.startswith("did not finish"):
                     statuses[i] = (False, f"unknown, the base run {why}")
                 elif tree is None:
-                    statuses[i] = (False, f"fails on the base ({why})")
+                    statuses[i] = (False, f"fails on the base ({why}){log_tail(log)}")
                 else:
                     controls.append((i, command))
         for i, command in controls:
@@ -444,7 +455,7 @@ def base_check(args):
     if unknown:
         print(f"{len(unknown)} proof(s) unknown ({', '.join(f'proof {i}' for i in unknown)}): the base run did not "
               "finish; raise --timeout or run it by hand. Not clean.")
-    if failed and not flagged and not unknown:
+    if failed:
         print(f"{len(failed)} proof(s) fail on the base. Read each reason: a proof that fails only because the clone "
               "lacks a gitignored file (local.properties, .env, node_modules) looks the same, and this check cannot "
               "tell the two apart.")

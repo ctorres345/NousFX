@@ -488,11 +488,32 @@ class BaseCheck(Base):
         self.assertIn("proof 1 (line 1): fails on the base", r.stdout)
         self.assertNotIn("passes on the base", r.stdout)
 
-    def test_base_check_never_reports_clean_when_every_proof_failed_there(self):
-        r = self.base_check("`test -f local.properties && grep -q a a.txt`")
+    def test_base_check_shows_why_a_proof_failed_and_says_a_missing_ignored_file_looks_the_same(self):
+        r = self.base_check("`echo no sdk.dir in local.properties >&2; exit 3`")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("No command proof passes on the base.", r.stdout)
-        self.assertIn("gitignored", r.stdout, "the output says a missing gitignored file looks like a failure")
+        self.assertIn("fails on the base (exited with 3)", r.stdout)
+        self.assertIn("| no sdk.dir in local.properties", r.stdout, "the proof's own output is the reason")
+        self.assertIn("gitignored", r.stdout)
+        self.assertNotIn("passes on the base", r.stdout)
+
+    def test_base_check_clone_has_no_origin_so_a_proof_cannot_push_to_the_real_repo(self):
+        r = self.base_check("`git remote | grep -q .`", "`git remote | grep -q origin && exit 0 || exit 1`")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("passes on the base", r.stdout)
+
+    def test_base_check_flags_pr_214_proofs_4_and_5_at_fda99926c0_and_not_with_guard(self):
+        top = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
+        if subprocess.run(["git", "cat-file", "-e", "fda99926c0^{commit}"], cwd=top, capture_output=True).returncode:
+            self.skipTest("commit fda99926c0 is not in this clone")
+        proofs = ["`python3 -B claude/skills/review-loop/scripts/prove.py lint docs/agents/ticket-template.md`",
+                  "`python3 -B scripts/test_ticket_template_single_copy.py`"]
+        r = run_script([PROVE, "base-check", self.write_list(ac(*proofs)), "--base", "fda99926c0"], cwd=top)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(len(re.findall(r"passes on the base", r.stdout)), 2, r.stdout)
+        guarded = ["guard: " + p for p in proofs]
+        r = run_script([PROVE, "base-check", self.write_list(ac(*guarded)), "--base", "fda99926c0"], cwd=top)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("passes on the base", r.stdout)
 
     def test_base_check_says_it_could_not_set_up_and_exits_2_when_the_clone_fails(self):
         r = self.base_check("`grep -q a a.txt`", base="0" * 40)
