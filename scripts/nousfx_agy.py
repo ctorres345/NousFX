@@ -3,8 +3,8 @@
 Sync owns one folder, <home>/.gemini/config/plugins/nousfx/:
   plugin.json       the plugin manifest
   rules/AGENTS.md   generated header + neutral rules + agy overlay + local.md + local.agy.md
-  hooks.json        the review gate as a PreToolUse hook on run_command
-  hooks/            agy_gate.py (harness/agy) and a copy of the gate with its parser (claude/hooks)
+  hooks.json        the review gate (PreToolUse) and the SessionStart drift hook (nousfx-drift.py)
+  hooks/            agy_gate.py (harness/agy), the gate/parser/drift copies (claude/hooks)
 (skills/<name> links come from nousfx_skills.plan). Nothing else under .gemini is touched.
 """
 import hashlib
@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,10 +23,19 @@ PLUGIN_REL = os.path.join(".gemini", "config", "plugins", "nousfx")
 MAX_BYTES = 24000
 GATE_FILES = ("review-gate.py", "pr_create_parser.py")  # copied from claude/hooks next to the adapter
 MARK_FILES = ("git_refs.py",)  # also copied, not hashed: only --mark and run-check import it, lazily, never the hook or `check` (NFX-108)
+DRIFT_FILE = "nousfx-drift.py"  # copied from claude/hooks for the SessionStart hook (NFX-317)
+DRIFT_TIMEOUT = 5  # seconds; the hook keeps its own 2 s budget and skips quietly past it
+MIN_SESSION_START_VERSION = (1, 5, 18)  # NFX-313 proved SessionStart on 1.5.18+; 1.5.0 lacked it
 ADAPTER = "agy_gate.py"  # copied from harness/agy
 GATE_BUDGET = 55  # seconds the gate may take; it blocks when they run out (NFX-102)
 GATE_TIMEOUT = GATE_BUDGET + 5  # the hook's own limit: a hook that times out lets the call through
 MATCHER = "run_command|.*create_pull_request"  # shell calls and any create-PR tool (regex on the tool name)
+MANUAL_DRIFT_LINE = (
+    '- agy has no session-start hook. At the start of a session, run '
+    '`python3 -B "{{NOUSFX_REPO}}/scripts/nousfx_sync.py" --check --summary --tools agy` (`python` on Windows). '
+    'If it exits 1, tell the user in one line that this machine is out of date and that the same command '
+    'without `--check --summary` updates it. Never run the sync yourself.'
+)
 
 CLAUDE_ONLY_TERMS = (
     r"Skill tool", r"ToolSearch", r"\bOpus\b", r"\bHaiku\b", r"\bFable\b", r"\bSonnet\b",
@@ -112,12 +122,71 @@ def rule_sources(repo, state, tool):
             (f"{name} local file", os.path.join(state, f"local.{tool}.md"), False)]
 
 
-def build_rules(repo, state, SyncError, repo_text=None, home=None, prefix=None):
+AGY_VERSION_CACHE = "agy-version.json"
+
+
+def parse_agy_version(text):
+    m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text or "")
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def detect_agy_version(state=None, write_cache=False):
+    override = os.environ.get("NOUSFX_AGY_VERSION", "").strip()
+    if override:
+        return parse_agy_version(override)
+    exe = shutil.which("agy")
+    if not exe:
+        return None
+    cache_path = os.path.join(state, AGY_VERSION_CACHE) if state else None
+    key = None
+    try:
+        real = os.path.realpath(exe)
+        st = os.stat(real)
+        key = {"path": real, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    except OSError:
+        pass
+    if cache_path and key:
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                cached = json.load(f)
+            if (isinstance(cached, dict) and all(cached.get(k) == key[k] for k in key)
+                    and isinstance(cached.get("version"), list) and len(cached["version"]) == 3
+                    and all(type(x) is int for x in cached["version"])):
+                return tuple(cached["version"])
+        except (OSError, ValueError, TypeError):
+            pass
+    try:
+        r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    ver = parse_agy_version(r.stdout + "\n" + r.stderr) if r.returncode == 0 else None
+    if write_cache and cache_path and key and ver is not None and not os.path.islink(cache_path):
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp = f"{cache_path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({**key, "version": list(ver)}, f)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return ver
+
+
+def supports_session_start(agy_version=None, state=None):
+    ver = detect_agy_version(state=state) if agy_version is None else agy_version()
+    return ver is None or ver >= MIN_SESSION_START_VERSION
+
+
+def build_rules(repo, state, SyncError, repo_text=None, home=None, prefix=None, session_start=True):
     put_prefix = nousfx_prefix.edit(state, SyncError, prefix)
 
     def fill(label, text):
         text = put_prefix(label, text)
-        return text.replace(REPO_PLACEHOLDER, repo_text or repo) if label == "agy overlay" else text
+        if label == "agy overlay":
+            if not session_start:
+                text = text.rstrip("\n") + "\n" + MANUAL_DRIFT_LINE + "\n"
+            text = text.replace(REPO_PLACEHOLDER, repo_text or repo)
+        return text
     out = assemble_rules(rule_sources(repo, state, "agy"), SyncError, fill, home, nousfx_prefix.path(state))
     size = len(out.encode("utf-8"))
     if size > MAX_BYTES:
@@ -136,23 +205,37 @@ def sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def hooks_text(adapter_path, python, hashes):
-    """hooks.json: run the adapter before every shell command. -I keeps PYTHONPATH from shadowing the stdlib.
-    hashes (adapter, gate, parser) go into the command: the adapter denies when a file no longer matches."""
+def hooks_text(adapter_path, python, hashes, drift=None):
+    """hooks.json: run the adapter before every shell command (and optionally the SessionStart drift hook).
+    -I keeps PYTHONPATH from shadowing the stdlib. hashes (adapter, gate, parser) go into the command:
+    the adapter denies when a file no longer matches."""
     hook = {"type": "command", "timeout": GATE_TIMEOUT,
             "command": f'{python} -I -B "{adapter_path}" --budget {GATE_BUDGET} --expect {",".join(hashes)}'}
-    return json.dumps({"nousfx-review-gate": {"PreToolUse": [{"matcher": MATCHER, "hooks": [hook]}]}},
-                      indent=2) + "\n"
+    cfg = {"nousfx-review-gate": {"PreToolUse": [{"matcher": MATCHER, "hooks": [hook]}]}}
+    if drift:
+        drift_path, repo, tools = drift
+        cfg["nousfx-drift"] = {
+            "SessionStart": [{
+                "type": "command",
+                "timeout": DRIFT_TIMEOUT,
+                "command": f'{python} -I -B "{drift_path}" --repo "{repo}" --tools {",".join(tools)} --format agy',
+            }]
+        }
+    return json.dumps(cfg, indent=2) + "\n"
 
 
-def plan_agy(repo, home, state, SyncError, python="python3", native=lambda p: p, prefix=None):
+def plan_agy(repo, home, state, SyncError, python="python3", native=lambda p: p, prefix=None,
+             tools=("agy",), agy_version=None):
     """{absolute path: text} for plugin.json, rules/AGENTS.md, hooks.json and hooks/*.
     python and native (path -> the form the hook command needs) differ on Windows."""
+    session_start = supports_session_start(agy_version, state=state)
     base = plugin_dir(home)
     wanted = {os.path.join(base, "plugin.json"): manifest_text(),
-              os.path.join(base, "rules", "AGENTS.md"): build_rules(repo, state, SyncError, native(repo), home, prefix)}
+              os.path.join(base, "rules", "AGENTS.md"): build_rules(
+                  repo, state, SyncError, native(repo), home, prefix, session_start=session_start)}
     sources = [(os.path.join(repo, "harness", "agy", ADAPTER), ADAPTER)]
-    sources += [(os.path.join(repo, "claude", "hooks", name), name) for name in (*GATE_FILES, *MARK_FILES)]
+    extra = (*GATE_FILES, *MARK_FILES, DRIFT_FILE) if session_start else (*GATE_FILES, *MARK_FILES)
+    sources += [(os.path.join(repo, "claude", "hooks", name), name) for name in extra]
     texts = {}
     for src, name in sources:
         text = _read(src)
@@ -160,7 +243,9 @@ def plan_agy(repo, home, state, SyncError, python="python3", native=lambda p: p,
             raise SyncError(f"missing agy gate source: {src}", 2)
         texts[name] = wanted[os.path.join(base, "hooks", name)] = text
     hashes = [sha256(texts[name]) for name in (ADAPTER, *GATE_FILES)]
-    wanted[os.path.join(base, "hooks.json")] = hooks_text(native(os.path.join(base, "hooks", ADAPTER)), python, hashes)
+    drift = (native(os.path.join(base, "hooks", DRIFT_FILE)), native(repo), tools) if session_start else None
+    wanted[os.path.join(base, "hooks.json")] = hooks_text(
+        native(os.path.join(base, "hooks", ADAPTER)), python, hashes, drift=drift)
     return wanted
 
 

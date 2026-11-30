@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NousFX session-start drift warning (SessionStart hook for Claude Code). NFX-57.
+"""NousFX session-start drift warning (SessionStart hook for Claude Code and agy). NFX-57, NFX-317.
 
 Tells me when this machine's harness is behind, so the Mac and the Windows PC do not drift apart:
   1. the installed files differ from what sync would write (`nousfx_sync.py --check --summary`);
@@ -20,7 +20,7 @@ Rules this file keeps:
   - Standard library only. The hook changes into the clone first, so on Windows a `git.exe` sitting in the
     project I opened is never the one that runs.
 
-Arguments (sync writes them into the hook command): --repo DIR --tools claude[,agy].
+Arguments (sync writes them into the hook command): --repo DIR --tools claude[,agy] [--format claude|agy].
 Test seams: --home, --state-home (passed on to sync) and --platform posix|windows.
 """
 import argparse
@@ -168,11 +168,24 @@ def message(args, counts, behind):
     return f"{head}. {action} in {args.repo}."
 
 
+def emit(text, fmt, user_only=False):
+    if fmt == "agy":
+        msg = {"systemMessage": "", "metadata": {"user_markdown": text}} if user_only else {"systemMessage": text}
+        print(json.dumps({"injectSteps": [{"systemMessage": msg}]}))
+        return
+    if user_only:
+        print(json.dumps({"systemMessage": text}))
+    else:
+        print(json.dumps({"systemMessage": text,
+                          "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
 def main(argv=None):
     started = time.monotonic()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--repo", required=True)
     ap.add_argument("--tools", default="claude")
+    ap.add_argument("--format", choices=("claude", "agy"), default="claude")
     ap.add_argument("--home")
     ap.add_argument("--state-home")
     ap.add_argument("--platform", choices=("posix", "windows"))
@@ -188,8 +201,8 @@ def main(argv=None):
     if where is None:
         return 0
     if where != "main":  # a note for me only: nothing from a branch reaches the model
-        print(json.dumps({"systemMessage": f"NousFX drift check skipped: the clone at {args.repo} is on {where}, "
-                                           f"not main."}))
+        emit(f"NousFX drift check skipped: the clone at {args.repo} is on {where}, not main.",
+             args.format, user_only=True)
         return 0
     counts, stale = drift_counts(args, deadline) or (None, False)
     behind = commits_behind(args, deadline)
@@ -200,8 +213,7 @@ def main(argv=None):
     if rules:
         lines.append(rules_message(args, rules))
     text = "\n".join(lines)
-    print(json.dumps({"systemMessage": text,
-                      "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+    emit(text, args.format)
     return 0
 
 
