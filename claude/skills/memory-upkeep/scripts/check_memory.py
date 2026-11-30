@@ -4,8 +4,9 @@
     python3 -I check_memory.py PROJECT [--json] [--home DIR]
     python3 -I check_memory.py --all [--json] [--home DIR]
 
-Reads only <home>/.claude/projects/<slug>/memory/ and handoff.md beside it (never the transcripts), or the
-project's older .claude/handoff.md or root HANDOFF.md. Repo facts come from file existence and read-only git commands.
+Reads only <home>/.claude/projects/<slug>/memory/ and the handoff note (never the transcripts): the shared
+<home>/.local/state/nousfx/handoffs/<slug>.md (NFX-319), else the older handoff.md beside memory/, else the
+project's .claude/handoff.md or root HANDOFF.md. Repo facts come from file existence and read-only git commands.
 It writes nothing. Exit 0 when there are no findings, 1 when there are, 2 on a usage error, 3 when it could not run.
 The --json format is documented in ../SKILL.md ("JSON output").
 """
@@ -27,10 +28,19 @@ except Exception as e:  # exit 1 means findings, so a failed import is 3
           "run from the NousFX skill link with Python 3.11+", file=sys.stderr)
     sys.exit(3)
 
+try:
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "handoff", "scripts"))
+    import handoff_path  # noqa: E402
+except Exception as e:
+    print(f"check_memory: cannot import the handoff skill's scripts/handoff_path.py ({e}); "
+          "run from the NousFX skill link", file=sys.stderr)
+    sys.exit(3)
+
 INDEX = "MEMORY.md"
 INDEX_LINES = 200   # Claude Code loads only the first 200 lines of MEMORY.md
 DUP_WORDS = 6
-HANDOFF = "handoff.md"  # beside memory/, outside the repo (NFX-158); the app blocks worktrees from the main checkout's .claude/
+HANDOFF = "handoff.md"  # beside memory/ (NFX-158): the old place since NFX-319, read only when the shared note is missing
+REPO_LINE = re.compile(r"^Repo:[ \t]*(\S.*?)[ \t]*$", re.M)
 HANDOFFS = (".claude/handoff.md", "HANDOFF.md")  # in the repo, reported with '/' on every OS; .claude/ one is legacy
 HEADER = re.compile(r"(\d{4}-\d{2}-\d{2})\s*[,·]\s*`?([^\s,`()]+)`?\s*[,·]\s*`?([0-9a-f]{7,40})\b`?")
 DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
@@ -46,7 +56,7 @@ SYMBOL = re.compile(r"^([A-Za-z_][\w.]*)\(\)$")
 
 def slug(path):
     """Claude Code's project folder name: every character that is not a letter or digit becomes '-'."""
-    return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(path))
+    return handoff_path.slug(path)
 
 
 def unslug(name):
@@ -241,28 +251,64 @@ def checked_out(path):
     return found
 
 
+def shared_note(home_dir, repo_path=None):
+    """The shared note for the project folder home_dir (<home>/.claude/projects/<slug>): its path and its name here.
+    The name comes from the repo's own key when known: Claude Code may shorten a very long folder name."""
+    home = os.path.dirname(os.path.dirname(os.path.dirname(home_dir)))
+    name = handoff_path.file_name(handoff_path.key(repo_path) if repo_path else os.path.basename(home_dir))
+    return os.path.join(handoff_path.state_dir(home), name), "handoffs/" + name
+
+
 def check_handoff(repo, home_dir=None):
-    """home_dir is the project's folder under ~/.claude/projects, which holds the note since NFX-158."""
-    candidates = [(os.path.join(home_dir, HANDOFF), HANDOFF)] if home_dir else []
+    """home_dir is the project's folder under ~/.claude/projects. The shared note (NFX-319) wins, then the
+    handoff.md beside memory/ (NFX-158), then the repo's own files. An empty shared note counts as missing, and a
+    broken link is still a finding."""
+    candidates, new, new_rel, old = [], None, None, None
+    if home_dir:
+        new, new_rel = shared_note(home_dir, repo.path if repo.is_git else None)
+        old = os.path.join(home_dir, HANDOFF)
+        if os.path.islink(os.path.dirname(new)) and (os.path.lexists(new) or os.path.lexists(old)):
+            return new_rel, [finding("handoff-symlink", new_rel, f"{os.path.dirname(new)} is a link; not read")]
+        candidates = [(new, new_rel), (old, HANDOFF)]
     candidates += [(os.path.join(repo.path, *rel.split("/")), rel) for rel in HANDOFFS]
     for path, rel in candidates:
-        if os.path.isfile(path):
+        if os.path.islink(path) or (os.path.isfile(path) and (path != new or os.path.getsize(path) > 0)):
             break
     else:
         return None, []
-    old_note = os.path.join(repo.path, *HANDOFFS[0].split("/"))  # flagged even next to a new note: they drift
-    legacy = [finding("handoff-legacy", HANDOFFS[0], f"{HANDOFFS[0]} is the old place; /handoff now writes "
-                      f"{os.path.join(home_dir, HANDOFF)}; merge its lines there; the user (or a main-checkout session) deletes it")] \
-        if home_dir and os.path.isfile(old_note) else []
+    out = []
+    old_repo_note = os.path.join(repo.path, *HANDOFFS[0].split("/"))  # flagged even next to a new note: they drift
+    if home_dir and os.path.isfile(old_repo_note):
+        out.append(finding("handoff-legacy", HANDOFFS[0], f"{HANDOFFS[0]} is the old place; /handoff now writes "
+                           f"{new}; merge its lines there; the user (or a main-checkout session) deletes it"))
+    if home_dir and os.path.islink(old) and path != old:
+        out.append(finding("handoff-symlink", HANDOFF, f"{HANDOFF} beside memory/ is a link; not read"))
+    elif home_dir and os.path.isfile(old) and not os.path.islink(old):
+        if path == new and not os.path.islink(new):
+            newer = os.stat(old).st_mtime > os.stat(new).st_mtime
+            how = ("it is newer than the shared note: merge its lines there once, then the user deletes it" if newer
+                   else "the user (or a main-checkout session) deletes it")
+            out.append(finding("handoff-legacy-claude", HANDOFF, f"{HANDOFF} beside memory/ is the old place; {new_rel} wins; {how}"))
+        else:
+            out.append(finding("handoff-legacy-claude", HANDOFF, f"{HANDOFF} beside memory/ is the old place; "
+                               f"/handoff writes {new} on its next write; it is read until then"))
     if os.path.islink(path):
-        return rel, [finding("handoff-symlink", rel, f"{rel} is a link; not read")]
+        return rel, out + [finding("handoff-symlink", rel, f"{rel} is a link; not read")]
+    if rel == new_rel:
+        out += [finding("handoff-mode", rel, m) for m in handoff_path.mode_problems(path)]
     if not repo.is_git:
-        return rel, legacy
-    parsed = parse_header("\n".join(read(path).splitlines()[:5]))
+        return rel, out
+    text = "\n".join(read(path).splitlines()[:5])
+    parsed = parse_header(text)
     if not parsed:
-        return rel, legacy + [finding("handoff-header", rel, "no \"date, branch, short sha\" in the first lines")]
+        return rel, out + [finding("handoff-header", rel, "no \"date, branch, short sha\" in the first lines")]
+    claimed = REPO_LINE.search(text)
+    said = os.path.expanduser(claimed.group(1).strip("`'\" ")) if claimed else None
+    if said and handoff_path.key(said) != handoff_path.key(repo.path):
+        out.append(finding("handoff-repo", rel, f"the note says Repo: {claimed.group(1)}; this repo is {repo.path}; "
+                           "another repo's note (or a moved one): its claims are not used"))
+        return rel, out
     date, branch, sha = parsed
-    out = legacy
     where = checked_out(repo.path).get(branch, repo.path)  # a worktree session's note names its own branch
     current = git(where, "branch", "--show-current")[1] or "(detached HEAD)"
     if branch != current:
@@ -310,9 +356,11 @@ def check_project(mem, project, ambiguous=None, handoff_at=None):
 def run(home, project=None, all_projects=False):
     root = os.path.join(home, ".claude", "projects")
     if all_projects:
-        names = sorted(n for n in os.listdir(root) if os.path.isdir(os.path.join(root, n, "memory"))
-                       or os.path.isfile(os.path.join(root, n, HANDOFF))) \
-            if os.path.isdir(root) else []
+        shared = handoff_path.state_dir(home)
+        names = sorted({n for n in (os.listdir(root) if os.path.isdir(root) else [])
+                        if os.path.isdir(os.path.join(root, n, "memory")) or os.path.isfile(os.path.join(root, n, HANDOFF))}
+                       | {f[:-3] for f in (os.listdir(shared) if os.path.isdir(shared) else [])
+                           if f.endswith(".md") and not handoff_path.is_cut(f[:-3])})
         results = []
         for n in names:
             project, ambiguous = resolve(n)
@@ -364,7 +412,7 @@ def main(argv=None):
     except Exception as e:  # exit 1 means findings, so any failure to run is 3
         print(f"check_memory: {e}", file=sys.stderr)
         return 3
-    print(json.dumps({"version": 1, "projects": results}, indent=2, sort_keys=True) if args.json
+    print(json.dumps({"version": 2, "projects": results}, indent=2, sort_keys=True) if args.json
           else text_report(results))
     return 1 if any(r["findings"] for r in results) else 0
 

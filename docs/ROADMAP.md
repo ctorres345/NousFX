@@ -2,7 +2,7 @@
 
 - Date: 2026-11-15 (v1.3.0 release PR NFX-151)
 - HEAD: `d43f200` on `main` (NFX-151 is on branch `cesar/NFX-151`)
-- Source: Jira NFX, `statusCategory != Done` (24 tickets, the query ran 2026-11-15); `.claude/handoff.md`; `CHANGELOG.md`
+- Source: Jira NFX, `statusCategory != Done` (24 tickets, the query ran 2026-11-15); the handoff note; `CHANGELOG.md`
 - Since last run (2026-11-13): the open count went from 25 to 24 (NFX-20, 25, 111 and 149 closed; new tickets include NFX-151). v1.3 "Via 2" is done. NFX-125 and NFX-141 moved to v1.4.
 
 ## Answer

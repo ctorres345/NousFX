@@ -243,6 +243,14 @@ Via comes from the marketplace in this repo; sync does not install it.
 
 Before releasing a change, run `python3 plugins/via/scripts/test_via_setup.py`, `python3 plugins/via/scripts/test_via_run.py` and `claude plugin validate . --strict`.
 
+## Let agy write the handoff folder
+
+Once per machine (NFX-319). agy reads the shared handoff note without a grant; it needs one to write it. Sync does not touch agy's settings, so the grant is yours.
+
+1. Make the folder private: `python3 -I -B ~/.agents/skills/handoff/scripts/handoff_path.py --prepare` (from any repo; creates `~/.local/state/nousfx/handoffs` as 0700).
+2. In `~/.gemini/antigravity-cli/settings.json`, add to `permissions.allow` one entry with the absolute folder, no glob: `write_file(/Users/<you>/.local/state/nousfx/handoffs)` (a folder rule covers the files in it: NFX-313 item 8, `docs/agy-capabilities.md`). Never grant `~/.config/nousfx` or `~/.local/state/nousfx`.
+3. Check: `agy -p "what does the handoff say?"` in a repo with a note prints its content. Without the grant, agy prints the note for you to save and writes nothing.
+
 ## Roll back a sync
 
 Every sync backs up what it changes under `~/.config/nousfx/backups/<stamp>/`, and `--restore` puts the last backup back. Files the run created are removed.
