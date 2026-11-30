@@ -104,6 +104,7 @@ prove.py run LIST ──► every `Proof:` line parses? ──► run each proof
                        └─► all pass: write signed claude-proof-pass
 prove.py attest LIST ──► stamp MAC, kind, tree, branch and proof hash match? ──► AC-Proof: n/n manual:m <tree> <sha>
 prove.py lint LIST ──► same parser, runs nothing ──► "line N: why" for each refused line (exit 2), else exit 0
+prove.py base-check LIST --base HASH ──► each command proof in a clone at HASH ──► "proof N (line L): passes on the base" refused unless guard: (exit 2)
 ```
 
 - LIST is any Markdown file holding the ticket's acceptance criteria. `Proof: \`command\`` is run at the repo top level (default 600 s each, `--timeout`). `Proof: manual: <step>` is listed and never run or counted. `Proof: manual: <step> Backup: <proof>` is the same, and `attest` lists the backup under the step; an empty or repeated `Backup:` is refused. Any other `Proof:` line is refused, so a typo cannot drop a criterion. A list with no command proof is refused.

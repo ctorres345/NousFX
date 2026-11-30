@@ -457,6 +457,81 @@ class BaseRun(Base):
         self.assertEqual([n for n in os.listdir(tmp) if n.startswith("prove-base-")], [])
 
 
+class BaseCheck(Base):
+    """NFX-327: `base-check LIST --base HASH` runs each command proof in a clone at HASH, before any change exists,
+    and refuses the ones that pass there without `guard:`. The fixture is BaseRun's: the base has a.txt only."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.git("rev-parse", "HEAD")
+
+    def base_check(self, *proofs, extra=(), base=None, env=None, cwd=None):
+        return run_script([PROVE, "base-check", self.write_list(ac(*proofs)), "--base", base or self.base, *extra],
+                          cwd=cwd or self.repo, env=env)
+
+    def test_base_check_flags_a_proof_that_passes_on_the_base_without_guard(self):
+        r = self.base_check("`grep -q a a.txt`", "`grep -q a a.txt && test -f a.txt`", "`grep -q feature a.txt`")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(len(re.findall(r"passes on the base", r.stdout)), 2, r.stdout)
+        self.assertIn("proof 1 (line 1): passes on the base", r.stdout)
+        self.assertIn("proof 2 (line 2): passes on the base", r.stdout)
+        self.assertIn("guard:", r.stdout)
+
+    def test_base_check_does_not_flag_the_same_proofs_marked_guard(self):
+        r = self.base_check("guard: `grep -q a a.txt`", "guard: `grep -q a a.txt && test -f a.txt`")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("passes on the base", r.stdout)
+
+    def test_base_check_does_not_flag_a_proof_that_fails_on_the_base(self):
+        r = self.base_check("`grep -q feature a.txt`")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("proof 1 (line 1): fails on the base", r.stdout)
+        self.assertNotIn("passes on the base", r.stdout)
+
+    def test_base_check_never_reports_clean_when_every_proof_failed_there(self):
+        r = self.base_check("`test -f local.properties && grep -q a a.txt`")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("No command proof passes on the base.", r.stdout)
+        self.assertIn("gitignored", r.stdout, "the output says a missing gitignored file looks like a failure")
+
+    def test_base_check_says_it_could_not_set_up_and_exits_2_when_the_clone_fails(self):
+        r = self.base_check("`grep -q a a.txt`", base="0" * 40)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("is not a commit", r.stderr)
+        broken = os.path.join(self._tmp.name, "nogit")
+        os.makedirs(broken)
+        r = self.base_check("`true`", cwd=broken)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("base run could not set up", r.stdout + r.stderr)
+
+    def test_base_check_timeout_is_unknown_and_exits_2_never_clean(self):
+        r = self.base_check("`sleep 30`", extra=("--timeout", "1"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("proof 1 (line 1): unknown, the base run did not finish", r.stdout)
+
+    def test_base_check_runs_only_in_the_clone_and_leaves_no_clone_behind(self):
+        before = self.git("status", "--porcelain", "--ignored")
+        tmp = os.path.join(self._tmp.name, "tmp")
+        os.makedirs(tmp)
+        r = self.base_check("`touch written.txt && grep -q a a.txt`", "guard: `true`",
+                            env={**os.environ, "TMPDIR": tmp})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "written.txt")))
+        self.assertEqual(self.git("status", "--porcelain", "--ignored"), before)
+        self.assertEqual([n for n in os.listdir(tmp) if n.startswith("prove-base-")], [])
+
+    def test_base_check_prints_the_proof_it_is_running_and_keeps_the_timeout_default(self):
+        r = self.base_check("`grep -q feature a.txt`")
+        self.assertIn("base run, proof 1 (line 1)", r.stdout)
+        out = run_script([PROVE, "base-check", "-h"], cwd=self.repo).stdout
+        self.assertIn("default 600", out)
+
+    def test_base_check_skips_manual_proofs_and_needs_no_command_proof(self):
+        r = self.base_check("manual: look")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("passes on the base", r.stdout)
+
+
 class Guard(Base):
     """NFX-213 adds the `guard:` parse NFX-299 names: a no-regression proof that runs and is never flagged at base."""
 

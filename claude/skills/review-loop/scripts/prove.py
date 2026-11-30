@@ -6,6 +6,7 @@ Python only, standard library only; runs the same on macOS and Windows.
     python3 -B prove.py run LIST [--timeout SECONDS] [--base HASH]
     python3 -B prove.py attest LIST
     python3 -B prove.py lint LIST
+    python3 -B prove.py base-check LIST --base HASH [--timeout SECONDS]
 
 LIST is a Markdown file taken from the ticket's acceptance criteria (a PR table's cells have no `Proof:` prefix, so
 they are not read). Every line with `Proof:` is one proof:
@@ -34,6 +35,15 @@ base run timed out or the proof also fails in a clean clone of the change tree (
 the clone lacks gitignored setup). Guards and the trusted [check] command get no base run. Flags are print-only: the
 exit code and the stamp are those of the normal run; review-loop's Record step turns each flag into a `med` finding.
 A HASH that is not a commit exits 2 before any proof runs.
+
+`base-check LIST --base HASH` (NFX-327) is the ticket-time form of that check: it needs no stamp, no working-tree pass
+and no change tree, so a ticket not yet implemented can use it (ticket-check runs it against the default branch HEAD).
+Each command proof runs in a temporary clone at HASH, never in the working tree, and prints "proof N (line L): ..."
+for it: "passes on the base" (refused unless the proof is `guard:`, since a proof that already passes proves nothing
+about the change), "fails on the base" (expected), or "unknown" on a timeout. Exit 2 if any proof passes or is unknown,
+or the clone cannot be made ("base run could not set up"); else exit 0. With no control clone of a change, a proof that
+fails because the clone lacks gitignored setup looks like an expected failure: the output says so and never says
+"clean". Guards, manual proofs and the trusted [check] command are not run.
 
 `run` stops at the first failing proof (exit 2, no stamp). When all pass, it writes a signed stamp in the git dir
 (claude-proof-pass) that binds the working-tree hash, the branch and a hash of the normalized proofs. `attest`
@@ -330,13 +340,14 @@ def base_commit(cwd, base):
         raise Refused(f"--base {base} is not a commit here") from None
 
 
-def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout):
+def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout, lines=None):
     """[(n, flagged, text)] for each proof `run` runs, numbered as `run` numbers them, from a temporary clone that is
     always removed (NFX-213). First every proof runs at the base: a pass there is flagged, a timeout is unknown, never
     good. Then each proof that failed at the base runs again on a clean copy of the change tree, the control
     testfail.py also runs: a pass there means it fails without the change, a fail means the clone lacks something git
     does not track, so the result is unknown. A guard is never checked, and the [check] command (`suite`) gets no
-    base run."""
+    base run. `tree` None (base-check, NFX-327) has no change to control against: a failure is then just "fails on
+    the base", and `lines` (the line number of each proof, in order) is added to what is printed."""
     scratch = tempfile.mkdtemp(prefix="prove-base-")
     copy = os.path.join(scratch, "repo")
     log = os.path.join(scratch, "proof.log")
@@ -358,18 +369,22 @@ def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout):
             git(["clean", "-q", "-ffdx"], copy, quiet)
 
         for i, (kind, command) in enumerate([p for p in proofs if p[0] in RUNS], 1):
+            at = f" (line {lines[i - 1]})" if lines else ""
             if kind == "guard":
                 statuses[i] = (False, "guard, not checked at the base")
             elif command == suite:
                 statuses[i] = (False, "the [check] command, not run at the base")
             else:
-                print(f"  base run, proof {i}", flush=True)
+                print(f"  base run, proof {i}{at}: {command}", flush=True)
                 fresh_checkout(base)
                 ok, why = gate.run_check(copy, {**check, "command": command}, log)
                 if ok:
-                    statuses[i] = (True, f"passes without the change (base {base[:10]})")
+                    statuses[i] = (True, f"passes {'on the base' if lines else 'without the change'} "
+                                   f"(base {base[:10]})")
                 elif why.startswith("did not finish"):
                     statuses[i] = (False, f"unknown, the base run {why}")
+                elif tree is None:
+                    statuses[i] = (False, f"fails on the base ({why})")
                 else:
                     controls.append((i, command))
         for i, command in controls:
@@ -386,6 +401,56 @@ def base_statuses(gate, cwd, base, tree, branch, proofs, suite, timeout):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     return [(i, *statuses[i]) for i in sorted(statuses)]
+
+
+def proof_lines(text):
+    """The line number of each proof `parse` accepted, in order; the list is linted first, so every match is one."""
+    return [n for n, line in enumerate(text.splitlines(), 1) if PROOF_LINE.search(line)]
+
+
+def base_check(args):
+    """The ticket-time base check (NFX-327): see the module docstring. Exit 2 unless every command proof is a guard or
+    fails on the base for the run's own reason."""
+    cwd = os.getcwd()
+    if args.timeout < 1:
+        raise Refused("--timeout must be at least 1 second")
+    text = read_text(args.list)
+    proofs, problems = parse(text)
+    if problems:
+        raise Refused(problems[0])
+    lines = proof_lines(text)
+    gate = load_gate()
+    try:
+        base = base_commit(cwd, args.base)
+    except Refused as e:
+        raise Refused(f"base run could not set up: {e}") from None
+    runs = [(kind, n) for (kind, _), n in zip(proofs, lines) if kind in RUNS]
+    all_lines = [n for _, n in runs]
+    print(f"Base check against {base[:10]}:", flush=True)
+    try:
+        statuses = base_statuses(gate, cwd, base, None, "base-check", [p for p in proofs if p[0] != "manual"],
+                                 check_command(gate, cwd), args.timeout, all_lines)
+    except Exception as e:
+        raise Refused(f"base run could not set up: {e}") from None
+    for i, _, status in statuses:
+        print(f"  proof {i} (line {all_lines[i - 1]}): {status}")
+    flagged = [i for i, bad, _ in statuses if bad]
+    unknown = [i for i, _, status in statuses if status.startswith("unknown")]
+    failed = [i for i, _, status in statuses if status.startswith("fails")]
+    if flagged:
+        print(f"{len(flagged)} proof(s) already pass on the base: {', '.join(f'proof {i}' for i in flagged)}. A proof "
+              "that passes before the change proves nothing about it: rewrite it so it fails at the base, or mark a "
+              "no-regression check `guard:`.")
+    if unknown:
+        print(f"{len(unknown)} proof(s) unknown ({', '.join(f'proof {i}' for i in unknown)}): the base run did not "
+              "finish; raise --timeout or run it by hand. Not clean.")
+    if failed and not flagged and not unknown:
+        print(f"{len(failed)} proof(s) fail on the base. Read each reason: a proof that fails only because the clone "
+              "lacks a gitignored file (local.properties, .env, node_modules) looks the same, and this check cannot "
+              "tell the two apart.")
+    if not (flagged or unknown or failed):
+        print("No command proof to run on the base (guards and manual proofs are not run).")
+    return 2 if flagged or unknown else 0
 
 
 def report_base(gate, cwd, base, tree, branch, proofs, timeout):
@@ -493,10 +558,7 @@ def lint(args):
     return 0
 
 
-def main(argv=None):
-    for stream in (sys.stdout, sys.stderr):  # ticket text echoed to a cp1252 pipe on Windows must not crash lint
-        with contextlib.suppress(AttributeError, ValueError):
-            stream.reconfigure(errors="backslashreplace")
+def build_parser():
     parser = argparse.ArgumentParser(prog="prove.py", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("run", help="run the proofs and write the stamp")
@@ -511,6 +573,20 @@ def main(argv=None):
     p = sub.add_parser("lint", help="list the Proof: lines run would refuse; runs nothing")
     p.add_argument("list")
     p.set_defaults(fn=lint)
+    p = sub.add_parser("base-check", help="run each command proof in a clone at --base; refuse the ones that pass "
+                       "there without guard: (NFX-327)")
+    p.add_argument("list")
+    p.add_argument("--base", required=True, help="the commit to check against, e.g. the default branch HEAD")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per proof (default 600)")
+    p.set_defaults(fn=base_check)
+    return parser
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):  # ticket text echoed to a cp1252 pipe on Windows must not crash lint
+        with contextlib.suppress(AttributeError, ValueError):
+            stream.reconfigure(errors="backslashreplace")
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
         return args.fn(args)
