@@ -14,6 +14,7 @@ Out: ...
 - [ ] Checkable behavior. Proof: `command that shows it`
 - [ ] Behavior only a device or network shows. Proof: manual: the step to run
 - [ ] Behavior a quota-limited or paid service shows. Proof: manual: the step Backup: a recorded output or a stubbed run
+- [ ] A speed, memory, size or battery claim. Proof: `command that exits non-zero when the number misses its target`
 
 ## Failure modes
 - One bullet per way it could break in production, and what it does then. The plan maps each bullet to a test (review-loop `failure_modes.py list`).
@@ -59,6 +60,8 @@ A ticket gets `ready-for-agent` only when all of these hold:
 - A UI ticket names its prototype artboard and concrete values. If no prototype exists, it says so and states the visual source to follow (for example `docs/DESIGN_SYSTEM.md`), or it stays `ready-for-human` until a prototype is approved.
 - A script a skill calls lives in `claude/skills/<skill>/scripts/`, which sync ships to every machine. Repo `scripts/` is for repo-only tools and tests. The ticket names the right one.
 - A ticket with the `needs-assets` label has a filled `## Assets` section (at least one real row). With the label and an empty or `None` section it stays out of `ready-for-agent`.
+- A ticket that claims a speed, memory, size or battery gain states the metric and its target, the fixed input, the number of runs (enough to show the spread, or one for a deterministic measure such as file size) and a baseline taken on the default branch before the change. Its `Proof:` compares the measurement with the target and exits non-zero on a miss, so `prove.py` can run it. A gain only a device shows is `Proof: manual: <step>` with `Backup: <recorded numbers>`. "Faster", "lighter" or "should improve" with no number is not ready. Tickets that claim no such gain skip this rule.
+- The PR's proof table for such a ticket adds one row per metric with the columns Metric, Baseline, After and Method, for example `cold start | 820 ms | 610 ms | median of 5 runs, release build, same device`.
 
 ## Batch review
 
