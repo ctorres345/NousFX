@@ -70,6 +70,8 @@ class Fixture(unittest.TestCase):
         sh(self.repo, "git", "checkout", "-q", "-b", "cesar/NFX-1")
         self.project_dir = os.path.join(self.home, ".claude", "projects", check_memory.slug(self.repo))
         self.mem = os.path.join(self.project_dir, "memory")
+        self.note = os.path.join(self.home, ".local", "state", "nousfx", "handoffs", check_memory.slug(self.repo) + ".md")
+        self.note_rel = "handoffs/" + os.path.basename(self.note)  # the shared note since NFX-319
         # A transcript beside memory/: the script must never open it.
         write(os.path.join(self.project_dir, "abc.jsonl"), '{"never": "read"}\n')
 
@@ -81,9 +83,16 @@ class Fixture(unittest.TestCase):
     def stale_handoff(self):
         self.handoff(f"# Handoff: demo (2026-11-01, main, {self.first})")
 
-    def handoff(self, header, legacy=False):
-        folder = os.path.join(self.repo, ".claude") if legacy else self.project_dir  # beside memory/ (NFX-158)
-        write(os.path.join(folder, "handoff.md"), header + "\n\n## Goal\nx\n")
+    def handoff(self, header, legacy=False, old=False):
+        """The shared note (NFX-319); old=True the one beside memory/ (NFX-158); legacy=True the repo's .claude/ one."""
+        if legacy:
+            path = os.path.join(self.repo, ".claude", "handoff.md")
+        else:
+            path = os.path.join(self.project_dir, "handoff.md") if old else self.note
+        write(path, header + "\n\n## Goal\nx\n")
+        if path == self.note:
+            os.chmod(os.path.dirname(path), 0o700)
+            os.chmod(path, 0o600)
 
     def run_json(self, *extra):
         out = io.StringIO()
@@ -143,9 +152,9 @@ class Findings(Fixture):
         self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
         self.stale_handoff()
         found, data = self.kinds()
-        self.assertIn(("handoff-branch", "handoff.md"), found)
-        self.assertIn(("handoff-sha", "handoff.md"), found)
-        self.assertEqual(data["projects"][0]["handoff"], "handoff.md")
+        self.assertIn(("handoff-branch", self.note_rel), found)
+        self.assertIn(("handoff-sha", self.note_rel), found)
+        self.assertEqual(data["projects"][0]["handoff"], self.note_rel)
 
     def test_legacy_handoff_is_checked_and_flagged(self):
         self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
@@ -160,7 +169,7 @@ class Findings(Fixture):
         self.handoff("no header in the old copy", legacy=True)
         self.stale_handoff()
         found, data = self.kinds()
-        self.assertEqual(data["projects"][0]["handoff"], "handoff.md")
+        self.assertEqual(data["projects"][0]["handoff"], self.note_rel)
         self.assertIn(("handoff-legacy", ".claude/handoff.md"), found)  # a leftover copy drifts: flag it
         self.assertNotIn("handoff-header", {k for k, _ in found})  # but it is not the note that is read
 
@@ -170,6 +179,112 @@ class Findings(Fixture):
         self.handoff(f"# Handoff: demo (2026-11-01, cesar/NFX-1, {head})")
         found, _ = self.kinds()
         self.assertEqual(found, set())
+
+    def test_handoff_neutral_new_wins_and_the_old_beside_memory_is_flagged(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        head = sh(self.repo, "git", "rev-parse", "--short", "HEAD")
+        self.handoff(f"# Handoff: demo (2026-11-01, main, {self.first})", old=True)
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head})")
+        found, data = self.kinds()
+        self.assertEqual(data["projects"][0]["handoff"], self.note_rel)
+        self.assertIn(("handoff-legacy-claude", "handoff.md"), found)
+        self.assertNotIn("handoff-sha", {k for k, _ in found})
+
+    def test_handoff_neutral_reads_the_old_one_only_when_the_new_is_missing(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        self.handoff(f"# Handoff: demo (2026-11-01, main, {self.first})", old=True)
+        found, data = self.kinds()
+        self.assertEqual(data["projects"][0]["handoff"], "handoff.md")
+        self.assertIn(("handoff-legacy-claude", "handoff.md"), found)
+        self.assertIn(("handoff-sha", "handoff.md"), found)
+
+    def test_handoff_neutral_says_when_the_old_note_is_newer(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        head = sh(self.repo, "git", "rev-parse", "--short", "HEAD")
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head})")
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head})", old=True)
+        old = os.path.join(self.project_dir, "handoff.md")
+        os.utime(old, (os.stat(self.note).st_mtime + 100,) * 2)
+        _, data = self.kinds()
+        ev = [f["evidence"] for f in data["projects"][0]["findings"] if f["kind"] == "handoff-legacy-claude"]
+        self.assertTrue(ev and "newer" in ev[0], ev)
+
+    def test_handoff_neutral_flags_a_note_others_can_read(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        head = sh(self.repo, "git", "rev-parse", "--short", "HEAD")
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head})")
+        os.chmod(self.note, 0o644)
+        found, _ = self.kinds()
+        self.assertIn(("handoff-mode", self.note_rel), found)
+
+    def test_handoff_neutral_refuses_a_symlinked_folder(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        write(os.path.join(elsewhere, os.path.basename(self.note)), "# Handoff: x (2026-11-30, main, abc1234)\n")
+        os.makedirs(os.path.dirname(os.path.dirname(self.note)))
+        os.symlink(elsewhere, os.path.dirname(self.note))
+        found, _ = self.kinds()
+        self.assertIn(("handoff-symlink", self.note_rel), found)
+        self.assertNotIn("handoff-sha", {k for k, _ in found})
+
+    def test_handoff_neutral_flags_a_broken_link_and_a_linked_old_note(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        head = sh(self.repo, "git", "rev-parse", "--short", "HEAD")
+        os.makedirs(os.path.dirname(self.note))
+        os.symlink(os.path.join(self.tmp, "nowhere"), self.note)
+        found, _ = self.kinds()
+        self.assertIn(("handoff-symlink", self.note_rel), found)
+        os.unlink(self.note)
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head})")
+        write(os.path.join(self.tmp, "real-old.md"), "x\n")
+        os.symlink(os.path.join(self.tmp, "real-old.md"), os.path.join(self.project_dir, "handoff.md"))
+        found, _ = self.kinds()
+        self.assertIn(("handoff-symlink", "handoff.md"), found)
+
+    def test_handoff_neutral_an_empty_shared_note_does_not_hide_the_old_one(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        self.handoff(f"# Handoff: demo (2026-11-01, main, {self.first})", old=True)
+        write(self.note, "")
+        os.chmod(self.note, 0o600)
+        found, data = self.kinds()
+        self.assertEqual(data["projects"][0]["handoff"], "handoff.md")
+        self.assertIn(("handoff-sha", "handoff.md"), found)
+        ev = [f["evidence"] for f in data["projects"][0]["findings"] if f["kind"] == "handoff-legacy-claude"]
+        self.assertTrue(ev and "next write" in ev[0] and "deletes" not in ev[0], ev)  # never advise deleting the only real note
+
+    def test_handoff_neutral_repo_line_may_be_quoted_or_use_a_tilde(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        head = sh(self.repo, "git", "rev-parse", "--short", "HEAD")
+        for said in (f"`{self.repo}`", f'"{self.repo}"'):
+            self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head})\nRepo: {said}")
+            found, _ = self.kinds()
+            self.assertEqual(found, set(), said)
+
+    def test_handoff_neutral_repo_line_may_name_a_worktree_of_the_repo(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        tree = os.path.join(self.tmp, "tree")
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "other", tree)
+        head = sh(self.repo, "git", "rev-parse", "--short", "HEAD")
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head})\nRepo: {tree}")
+        found, _ = self.kinds()
+        self.assertEqual(found, set())
+
+    def test_handoff_neutral_all_skips_a_cut_key_it_cannot_resolve(self):
+        write(os.path.join(os.path.dirname(self.note), "a" * 150 + "-0123456789abcdef.md"), "x\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            check_memory.main(["--all", "--json", "--home", self.home])
+        self.assertEqual(json.loads(out.getvalue())["projects"], [])
+
+    def test_handoff_neutral_header_with_a_tool_and_a_repo_line(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        head = sh(self.repo, "git", "rev-parse", "--short", "HEAD")
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head}, agy)\nRepo: {self.repo}")
+        found, _ = self.kinds()
+        self.assertEqual(found, set())
+        self.handoff(f"# Handoff: demo (2026-11-30, cesar/NFX-1, {head}, agy)\nRepo: {self.tmp}/other")
+        found, _ = self.kinds()
+        self.assertEqual({k for k, _ in found}, {"handoff-repo"})
 
     def test_header_variants(self):
         p = check_memory.parse_header
@@ -208,7 +323,7 @@ class Safety(Fixture):
             self.run_json()
         finally:
             RECORD[0] = False
-        handoff = os.path.join(self.project_dir, "handoff.md")
+        handoff = self.note
         inside = [p for p in OPENED if p.startswith(self.tmp + os.sep)]
         self.assertTrue(inside, "the audit hook saw no opens")
         bad = [p for p in inside if not p.startswith(self.mem + os.sep) and p != handoff]
@@ -246,7 +361,7 @@ class Safety(Fixture):
         with contextlib.redirect_stdout(out):
             check_memory.main(["--all", "--json", "--home", self.home])
         projects = json.loads(out.getvalue())["projects"]
-        self.assertEqual([(p["project"], p["handoff"]) for p in projects], [(self.repo, "handoff.md")])
+        self.assertEqual([(p["project"], p["handoff"]) for p in projects], [(self.repo, self.note_rel)])
 
     def test_unslug_handles_folder_names_with_mixed_punctuation(self):
         folder = os.path.join(self.tmp, ".odd_name-v2", "x.y")

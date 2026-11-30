@@ -25,11 +25,11 @@ The app removes a worktree only after about 30 days idle, so no clean-up rule is
 | Release artifacts (`.aab`, `.ipa`, signed builds) | `~/Releases/<project>/<version>-code<n>/` | Copy them there before the session ends; never hand over a worktree path. |
 | Logs worth keeping | `~/Releases/<project>/<version>-code<n>/` or another fixed folder outside the repo | Same. |
 | Secrets (keystores, signing configs, API keys) | `~/.config/nousfx/secrets/<project>/` | Builds read them from there (ANI-199). Agents only check that a file exists; they never open or print it. |
-| Handoff note | `~/.claude/projects/<key>/handoff.md`, beside the project's Claude Code memory | Every session of the repo, main checkout or worktree, reads and writes this one file (NFX-158); the app's guard does not cover it (checked from a worktree session in auto mode with Write and Edit, 2026-11-16: no block, no prompt; other permission modes not checked). The `handoff` skill has the path recipe. |
+| Handoff note | `~/.local/state/nousfx/handoffs/<key>.md` (folder 0700, file 0600) | Claude and agy sessions of the repo, main checkout or worktree, read and write this one file (NFX-158, NFX-319); for the old path the app's guard did not cover it (checked from a worktree session in auto mode with Write and Edit, 2026-11-16: no block, no prompt); the new folder is not checked yet. `handoff_path.py` in the `handoff` skill prints the path. Its first home, `~/.claude/projects/<key>/handoff.md`, is read only when the new note is missing. |
 
 ## The main checkout
 
-From a worktree, agents treat my main checkout as read-only: no edits, no git writes (switch, pull, commit, stash, reset) and no builds there. They may read it (for example an older handoff note). A session that runs in the main checkout itself (a thread) works there as usual.
+From a worktree, agents treat my main checkout as read-only: no edits, no git writes (switch, pull, commit, stash, reset) and no builds there. They may read it (for example an old handoff copy). A session that runs in the main checkout itself (a thread) works there as usual.
 
 ## Rules
 
