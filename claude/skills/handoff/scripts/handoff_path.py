@@ -114,9 +114,13 @@ def prepare(path, home=None):
         if os.path.islink(folder):
             raise Refused(f"{folder} is a link; not used")
         os.makedirs(folder, exist_ok=True)
-        if os.lstat(folder).st_uid != os.geteuid():
-            raise Refused(f"{folder} is not owned by you")
-        os.chmod(folder, 0o700)
+        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(dfd).st_uid != os.geteuid():
+                raise Refused(f"{folder} is not owned by you")
+            os.fchmod(dfd, 0o700)
+        finally:
+            os.close(dfd)
         if os.path.lexists(note):
             fd = os.open(note, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:

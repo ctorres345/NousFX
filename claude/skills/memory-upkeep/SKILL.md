@@ -44,7 +44,7 @@ Before re-deriving a past decision, use a targeted transcript search; never read
 `--json` prints one object, keys sorted, findings sorted by kind, file and evidence:
 
 ```json
-{"version": 1, "projects": [{"project": "/abs/repo or null", "memory": "/abs/memory or null",
+{"version": 2, "projects": [{"project": "/abs/repo or null", "memory": "/abs/memory or null",
   "handoff": "handoffs/<key>.md, handoff.md, .claude/handoff.md, HANDOFF.md or null", "findings": [{"kind": "...", "file": "note.md", "evidence": "..."}]}]}
 ```
 

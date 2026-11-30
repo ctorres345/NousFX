@@ -241,6 +241,16 @@ class Findings(Fixture):
         found, _ = self.kinds()
         self.assertIn(("handoff-symlink", "handoff.md"), found)
 
+    def test_handoff_neutral_broken_link_with_old_note_does_not_crash(self):
+        self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
+        self.handoff(f"# Handoff: demo (2026-11-01, main, {self.first})", old=True)
+        os.makedirs(os.path.dirname(self.note), exist_ok=True)
+        os.symlink(os.path.join(self.tmp, "nowhere"), self.note)
+        found, data = self.kinds()
+        self.assertIn(("handoff-symlink", self.note_rel), found)
+        ev = [f["evidence"] for f in data["projects"][0]["findings"] if f["kind"] == "handoff-legacy-claude"]
+        self.assertTrue(ev and "wins" not in ev[0], ev)
+
     def test_handoff_neutral_an_empty_shared_note_does_not_hide_the_old_one(self):
         self.memory("- [A](a.md) — a\n", {"a.md": "fine"})
         self.handoff(f"# Handoff: demo (2026-11-01, main, {self.first})", old=True)
@@ -343,7 +353,7 @@ class Safety(Fixture):
         _, one = self.run_json()
         _, two = self.run_json()
         self.assertEqual(one, two)
-        self.assertEqual(one["version"], 1)
+        self.assertEqual(one["version"], 2)
         self.assertEqual(set(one["projects"][0]), {"project", "memory", "handoff", "findings"})
         self.assertEqual(set(one["projects"][0]["findings"][0]), {"kind", "file", "evidence"})
 

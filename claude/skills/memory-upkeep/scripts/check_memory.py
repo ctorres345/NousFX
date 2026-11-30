@@ -284,7 +284,7 @@ def check_handoff(repo, home_dir=None):
     if home_dir and os.path.islink(old) and path != old:
         out.append(finding("handoff-symlink", HANDOFF, f"{HANDOFF} beside memory/ is a link; not read"))
     elif home_dir and os.path.isfile(old) and not os.path.islink(old):
-        if path == new:
+        if path == new and not os.path.islink(new):
             newer = os.stat(old).st_mtime > os.stat(new).st_mtime
             how = ("it is newer than the shared note: merge its lines there once, then the user deletes it" if newer
                    else "the user (or a main-checkout session) deletes it")
@@ -412,7 +412,7 @@ def main(argv=None):
     except Exception as e:  # exit 1 means findings, so any failure to run is 3
         print(f"check_memory: {e}", file=sys.stderr)
         return 3
-    print(json.dumps({"version": 1, "projects": results}, indent=2, sort_keys=True) if args.json
+    print(json.dumps({"version": 2, "projects": results}, indent=2, sort_keys=True) if args.json
           else text_report(results))
     return 1 if any(r["findings"] for r in results) else 0
 
