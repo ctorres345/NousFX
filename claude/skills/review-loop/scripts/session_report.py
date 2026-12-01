@@ -15,7 +15,8 @@ Usage:
 beside it: what shipped, decisions, one-way doors held for Cesar, what could not be verified, what to learn.
 <root> is $NOUSFX_REPORT_ROOT or ~/Releases; <name> defaults to the ticket key; `decide` refuses a --name that
 matches no report folder unless --new is passed (prevents stray folders). Files never go inside a git
-checkout, and a value that looks like a secret is refused before anything is written.
+checkout, and a value that looks like a secret is refused before anything is written. `render` redacts one that
+a hand edit put in the log.
 
 The log is append-only (idea from pstack's show-me-your-work skill, MIT, github.com/cursor/plugins).
 `decide` never edits or deletes: each entry gets the next id, and a wrong one is corrected by a new entry with
@@ -61,6 +62,7 @@ SECRET_RE = re.compile(
 )
 
 FIELDS = ("decision", "why", "rejected", "evidence", "result", "lesson", "held", "unverified", "term", "adr")
+REDACTED = "[redacted: looks like a secret]"
 REQUIRED = ("decision", "why", "rejected", "evidence", "result")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 PR_RE = re.compile(r"^#[1-9][0-9]*$")
@@ -317,6 +319,19 @@ def pr_list(args, keys):
     return sorted(prs.values(), key=lambda p: p["number"]), None
 
 
+def redact_entry(entry):
+    """The entry with each secret-shaped value replaced whole (some patterns match only a secret's start) and named
+    on stderr by entry id and field, never by value."""
+    clean = dict(entry)
+    for field in ("key",) + FIELDS:
+        value = entry.get(field, "")
+        if has_secret(value) or has_secret(cell(value)):
+            print("Warning: entry %d `%s` looks like a secret; redacted in the report." % (entry["id"], field),
+                  file=sys.stderr)
+            clean[field] = REDACTED
+    return clean
+
+
 def cmd_render(args):
     repo = repo_paths()
     top = repo[0] or os.getcwd()
@@ -324,7 +339,8 @@ def cmd_render(args):
     entries, _lines, bad = read_log(directory)
     if bad:
         print("Warning: %d unreadable log lines skipped in %s" % (bad, directory), file=sys.stderr)
-    keys = {e["key"] for e in entries}
+    entries = [redact_entry(e) for e in entries]
+    keys = {e["key"] for e in entries} - {REDACTED}
     replaced = {e["supersedes"]: e["id"] for e in entries if e.get("supersedes")}
     prs, pr_problem = pr_list(args, keys)
     out = ["# Session report: %s" % os.path.basename(directory), "", "## What shipped"]
@@ -346,7 +362,7 @@ def cmd_render(args):
         out += ["| id | ticket | decision | why | rejected alternative | evidence | result | lesson |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- |"]
         for e in entries:
-            bad = unresolved(e["evidence"], top)
+            bad = e["evidence"] != REDACTED and unresolved(e["evidence"], top)
             if bad:
                 print("Warning: entry %s evidence does not resolve: %s" % (e["id"], e["evidence"]), file=sys.stderr)
             ident = str(e["id"]) + (" (replaces %s)" % e["supersedes"] if e.get("supersedes") else "")
