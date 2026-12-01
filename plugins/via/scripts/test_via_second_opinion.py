@@ -146,7 +146,7 @@ class ViaSecondOpinionTest(unittest.TestCase):
         self.assertEqual(out["usage"], {"input_tokens": 7, "output_tokens": 1})
         self.assertNotIn("fallback", out)
         self.assertEqual(self.logged("agy-files.log").split(), ["shot0.png", "shot1.png"])
-        self.assertIn("gemini-4-argon-medium", self.logged("agy-args.log"))
+        self.assertIn("gemini-4-neon-high", self.logged("agy-args.log"))
         self.assertIsNone(self.logged("args.log"))
 
     def test_at_the_agy_limit_the_billed_key_answers_and_the_reply_says_so(self):
