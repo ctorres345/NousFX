@@ -923,6 +923,13 @@ class CommentsOnly(Base):
         self.write("README.md", "changed\n")
         self.assertRanAsToday(self.run_base())
 
+    def test_a_deleted_file_with_no_language_runs_as_today(self):
+        self.commit_base("Makefile", "all:\n")
+        self.commit_base("CODEOWNERS", "* @x\n")
+        self.git("rm", "-q", "Makefile", "CODEOWNERS")
+        self.comment_only()
+        self.assertRanAsToday(self.run_base())
+
     def checkout_with(self, comment_check):
         """A NousFX checkout layout (claude/{hooks,skills}) whose comment_check.py is `comment_check`, or none."""
         root = os.path.join(self._tmp.name, "NousFX", "claude")

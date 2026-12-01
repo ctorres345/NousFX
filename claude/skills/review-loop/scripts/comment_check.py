@@ -1026,8 +1026,8 @@ def adr_differences(root, path, text):
 
 def differences(root, base):
     """([(path, line or None, difference)] for every change since base that is more than comments, the number of
-    changed files verify left to the suite: other languages and file types). An extensionless file takes its
-    language from BASE, since the edit may have deleted its shebang."""
+    changed files verify left to the suite: other languages and file types, deleted ones included). An extensionless
+    file takes its language from BASE, since the edit may have deleted its shebang."""
     out, unchecked = [], 0
     for status, path, mode_changed in sorted(changed_files(root, base), key=lambda p: p[1]):
         if status == "M" and mode_changed:
@@ -1039,6 +1039,8 @@ def differences(root, base):
         if status == "D":
             if language(path, git(root, "show", f"{base}:{path}")):
                 out.append((path, None, "deleted"))
+            else:
+                unchecked += 1
             continue
         full = os.path.join(root, path)
         if status == "T" or os.path.islink(full):
