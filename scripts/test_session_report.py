@@ -407,6 +407,112 @@ class SessionReport(unittest.TestCase):
         with open(log, "rb") as f:
             self.assertEqual(f.read(), before)
 
+    # NFX-199: render redacts a secret-shaped value a hand edit put in the log.
+    REDACTED = "[redacted: looks like a secret]"
+    LOG_FIELDS = ("key", "decision", "why", "rejected", "evidence", "result", "lesson", "held", "unverified", "term",
+                  "adr")
+
+    def hand_edit(self, **values):
+        """Append one line to the log as a hand edit would, past `decide`'s checks."""
+        log = os.path.join(self.root, os.listdir(self.root)[0], "reports", "2026-11-19-t", "decisions.jsonl")
+        entry = {"key": "NFX-191", "id": 2, "decision": "d", "why": "w", "rejected": "r", "evidence": "#1",
+                 "result": "open"}
+        with open(log, "a") as f:
+            f.write(json.dumps(dict(entry, **values)) + "\n")
+
+    def test_render_redacts_a_secret_shaped_value_in_every_log_field(self):
+        self.decide()
+        for i, field in enumerate(self.LOG_FIELDS, 2):
+            self.hand_edit(**{"id": i, field: "token %s tail-%s-end" % (GH_SECRET, field)})
+        r = self.render("--prs", self.prs_file())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = self.read_report()
+        self.assertNotIn(GH_SECRET, text + r.stderr + r.stdout)
+        warnings = r.stderr.splitlines()
+        for i, field in enumerate(self.LOG_FIELDS, 2):
+            self.assertNotIn("tail-%s-end" % field, text + r.stderr, "only the match was redacted")
+            self.assertTrue(any("entry %d" % i in w and "`%s`" % field in w and "redacted" in w for w in warnings),
+                            "no warning names entry %d `%s`: %s" % (i, field, r.stderr))
+        table_cells, held, unverified, lesson_list, term = 7, 1, 1, 1, 1
+        self.assertEqual(text.count(self.REDACTED), table_cells + held + unverified + lesson_list + term)
+        self.assertIn("Use JSONL", text, "the clean entry was changed")
+
+    def test_render_redacts_a_whole_private_key_not_only_its_header(self):
+        self.decide()
+        body = "MIIinventedKeyBody"
+        self.hand_edit(why="-----BEGIN " + "PRIVATE KEY-----\n%s\n-----END PRIVATE KEY-----" % body)
+        self.hand_edit(id=3, why="-----BEGIN RSA\n" + "PRIVATE KEY-----\n%s" % body)
+        r = self.render("--prs", self.prs_file())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(body, self.read_report() + r.stderr)
+        self.assertIn(self.REDACTED, self.read_report())
+
+    def test_render_redacts_a_superseded_entry_and_leaves_the_log_alone(self):
+        self.decide()
+        self.hand_edit(decision="token " + GH_SECRET)
+        self.hand_edit(id=3, supersedes=2)
+        log = os.path.join(self.root, os.listdir(self.root)[0], "reports", "2026-11-19-t", "decisions.jsonl")
+        with open(log, "rb") as f:
+            before = f.read()
+        self.assertEqual(self.render("--prs", self.prs_file()).returncode, 0)
+        self.assertNotIn(GH_SECRET, self.read_report())
+        with open(log, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    @unittest.skipIf(os.name == "nt", "a fake gh on PATH is a shell script")
+    def test_a_secret_shaped_key_never_reaches_the_pr_search(self):
+        self.decide()
+        self.hand_edit(key="NFX-" + GH_SECRET)
+        bin_dir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(bin_dir)
+        calls = os.path.join(self.tmp.name, "calls")
+        gh = os.path.join(bin_dir, "gh")
+        with open(gh, "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" >> %s\necho '[]'\n" % shlex.quote(calls))
+        os.chmod(gh, 0o755)
+        env = dict(self.env, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        r = self.run_cli("render", "--date", "2026-11-19", "--name", "t", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(calls) as f:
+            searched = f.read()
+        self.assertIn("--search NFX-191 ", searched)
+        self.assertEqual(len(searched.splitlines()), 1, "the redacted key was searched")
+
+    def test_a_clean_log_with_hashes_renders_byte_for_byte_as_before(self):
+        self.decide()
+        sha1, sha256 = "0a1b2c3d4e" * 4, "0a1b2c3d" * 8
+        self.hand_edit(decision="tree " + sha1, why="task-" + sha1, rejected="sha256:" + sha256, evidence=sha1,
+                       result="AC-Proof: 2/2 manual:0 %s %s" % (sha1, sha256), lesson="short 0a1b2c3",
+                       held="commit " + sha1, unverified="blob " + sha256, term="oid: " + sha1)
+        r = self.render("--prs", self.prs_file())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("redacted", r.stderr)
+        main_wrote = """# Session report: 2026-11-19-t
+
+## What shipped
+| PR | title | state |
+| --- | --- | --- |
+| [#7](https://example.test/pull/7) | NFX-191: report | OPEN |
+
+## Decisions
+| id | ticket | decision | why | rejected alternative | evidence | result | lesson |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | NFX-191 | Use JSONL | Appending is crash safe | One JSON file | `scripts/test_session_report.py:1` | tests green |  |
+| 2 | NFX-191 | tree {h} | task-{h} | sha256:{s} | `{h}` (unresolved) | AC-Proof: 2/2 manual:0 {h} {s} | short 0a1b2c3 |
+
+## Held for Cesar (one-way doors)
+- NFX-191: tree {h}. Held because: commit {h}
+
+## Not verified
+- NFX-191: blob {s}
+
+## What to learn
+- NFX-191: short 0a1b2c3
+- oid: {h}
+""".format(h=sha1, s=sha256)
+        with open(self.report_path(), "rb") as f:
+            self.assertEqual(f.read().decode("utf-8"), main_wrote.replace("\n", os.linesep))
+
     def test_render_without_gh_still_writes_the_report(self):
         self.decide()
         bin_dir = os.path.join(self.tmp.name, "bin")
