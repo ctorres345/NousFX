@@ -14,6 +14,7 @@ Every prompt starts with NO_SHELL. agy's headless auto-deny is only the backstop
 Usage as a script: via_agy_call.py text --prompt-file FILE [--timeout S] [--model gemini-...] [--file PATH ...]
                                          [--project DIR]
 prints {"conversation_id", "response", "usage"}. Each --file is copied into agy's folder under its base name.
+`via_agy_call.py models [--timeout S] [--project DIR]` prints {"models": [ids]}, the gemini- ids `agy models` lists.
 When agy fails it prints "Stopped: ..." and exits 21 when the subscription limit is reached, 22 when agy is not
 installed or not signed in (callers may fall back to the billed API on these two), and 1 for anything else.
 The caller checks the outbound allow-list (via_outbound.py check --dest agy) first.
@@ -34,7 +35,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import via_home  # noqa: E402
 
-MODEL = "gemini-3.8-flash-low"
+MODEL = "gemini-4-neon-medium"
+MODEL_ID = re.compile(r"gemini-[a-z0-9.-]+")
+NOT_INSTALLED = "agy is not installed or not on PATH. Install the Antigravity CLI and sign in, then try again"
 NO_SHELL = ("Do not run shell commands, do not read, write or delete any file, and do not use any tool except "
             "generate_image (or the image-generator subagent that runs it) when an image is asked for. Answer "
             "in plain text.")
@@ -104,22 +107,11 @@ def agy_env():
     return {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k) and not CLOUD_ENV.match(k)}
 
 
-def call(prompt, timeout, model=MODEL, files=None, skip=(), draw=False):
-    """One agy call. Returns {"conversation_id", "response", ...} or raises AgyError with what agy said.
-
-    files maps a plain file name to its bytes. They are written into agy's empty folder, and the prompt lets agy
-    read only them."""
+def run_agy(agy, args, timeout, files):
+    """Runs agy with args in a temp folder holding files, and returns its stdout. Raises AgyError when it does not
+    answer in time or fails."""
     if not 1 <= timeout <= 1800:
         raise AgyError("the timeout must be 1 to 1800 seconds")
-    files = dict(files or {})
-    if not all(FILE_NAME.fullmatch(n) for n in files):
-        raise AgyError("a file name for agy must be a plain name (letters, digits, '_', '.', '-')")
-    if sum(len(d) for d in files.values()) > MAX_FILES:
-        raise AgyError("the files for agy are over %d bytes" % MAX_FILES)
-    rules = (DRAW_WITH if draw else READ_ONLY) % ", ".join(sorted(files)) if files else NO_SHELL
-    agy = find_agy(skip)
-    if not agy:
-        raise AgyUnavailable("agy is not installed or not on PATH. Install the Antigravity CLI and sign in, then try again")
     cwd = tempfile.mkdtemp(prefix="via-agy-")  # agy never sees the repo
     logs = tempfile.mkdtemp(prefix="via-agy-out-")  # output goes to files: a helper holding a pipe cannot stall us
     old = {}
@@ -137,11 +129,8 @@ def call(prompt, timeout, model=MODEL, files=None, skip=(), draw=False):
                 open(os.path.join(logs, "err"), "w+", encoding="utf-8", errors="replace") as err_f:
             try:
                 # Its own session, so the whole group (agy and every helper it started) can be killed.
-                proc = subprocess.Popen([agy, "-p", rules + "\n\n" + prompt, "--model", model, "--output-format",
-                                         "json", "--print-timeout", "%ds" % timeout, "--disable-slash-commands",
-                                         "--settings", SETTINGS], cwd=cwd,
-                                        stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, env=agy_env(),
-                                        start_new_session=True)
+                proc = subprocess.Popen([agy, *args], cwd=cwd, stdin=subprocess.DEVNULL, stdout=out_f,
+                                        stderr=err_f, env=agy_env(), start_new_session=True)
             except OSError as e:
                 raise AgyError("cannot start agy (%s)" % e.strerror)
             try:
@@ -161,14 +150,47 @@ def call(prompt, timeout, model=MODEL, files=None, skip=(), draw=False):
             signal.signal(sig, handler)
         shutil.rmtree(cwd, ignore_errors=True)
         shutil.rmtree(logs, ignore_errors=True)
+    code = proc.returncode
     said = err.strip()[-400:]  # only agy's own stderr: stdout can echo the prompt or the model's text
-    if proc.returncode != 0:
+    if code != 0:
         if LIMIT.search(said):
             raise AgyLimit("the subscription limit is reached; try again later. agy said: %s" % said)
         if SIGNED_OUT.search(said):
             raise AgyUnavailable("agy is not signed in. Run agy once and sign in with your Google account. agy said: %s"
                                  % said)
-        raise AgyError("agy failed (exit %d): %s" % (proc.returncode, said or out.strip()[-400:] or "no output"))
+        raise AgyError("agy failed (exit %d): %s" % (code, said or out.strip()[-400:] or "no output"))
+    return out
+
+
+def list_models(timeout, skip=()):
+    """The gemini- model ids `agy models` lists. Raises AgyError when the list cannot be read."""
+    agy = find_agy(skip)
+    if not agy:
+        raise AgyUnavailable(NOT_INSTALLED)
+    ids = [line.split(None, 1)[0] for line in run_agy(agy, ["models"], timeout, {}).splitlines() if line[:1].strip()]
+    ids = [i for i in ids if MODEL_ID.fullmatch(i)]
+    if not ids:
+        raise AgyError("no model id could be read from `agy models`")
+    return ids
+
+
+def call(prompt, timeout, model=MODEL, files=None, skip=(), draw=False):
+    """One agy call. Returns {"conversation_id", "response", ...} or raises AgyError with what agy said.
+
+    files maps a plain file name to its bytes. They are written into agy's empty folder, and the prompt lets agy
+    read only them."""
+    files = dict(files or {})
+    if not all(FILE_NAME.fullmatch(n) for n in files):
+        raise AgyError("a file name for agy must be a plain name (letters, digits, '_', '.', '-')")
+    if sum(len(d) for d in files.values()) > MAX_FILES:
+        raise AgyError("the files for agy are over %d bytes" % MAX_FILES)
+    rules = (DRAW_WITH if draw else READ_ONLY) % ", ".join(sorted(files)) if files else NO_SHELL
+    agy = find_agy(skip)
+    if not agy:
+        raise AgyUnavailable(NOT_INSTALLED)
+    out = run_agy(agy, ["-p", rules + "\n\n" + prompt, "--model", model, "--output-format", "json",
+                        "--print-timeout", "%ds" % timeout, "--disable-slash-commands", "--settings", SETTINGS],
+                  timeout, files)
     try:
         reply = json.loads(out)
     except ValueError:
@@ -275,9 +297,15 @@ def main():
     t.add_argument("--model", default=MODEL)
     t.add_argument("--file", action="append", default=[])
     t.add_argument("--project", action="append", default=[], help="never take agy from inside this folder")
+    m = sub.add_parser("models")
+    m.add_argument("--timeout", type=int, default=30)
+    m.add_argument("--project", action="append", default=[], help="never take agy from inside this folder")
     args = ap.parse_args()
     try:
-        if not re.fullmatch(r"gemini-[a-z0-9.-]+", args.model):
+        if args.cmd == "models":
+            print(json.dumps({"models": list_models(args.timeout, args.project)}))
+            return
+        if not MODEL_ID.fullmatch(args.model):
             raise AgyError("the model must be a gemini- model from `agy models`")
         files = {}
         for path in args.file:

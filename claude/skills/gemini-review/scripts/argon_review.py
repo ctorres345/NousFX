@@ -6,6 +6,7 @@ signed out) through the billed gemini-api key; see gemini_common.py.
 
 Usage: python3 -I -B argon_review.py --check | --shot a.png [--shot b.png ...] [--range BASE] [--brief "what changed"]
 Default range: merge base with the default branch, plus uncommitted and new files.
+--check also compares the pinned agy models with `agy models` on the agy route, and exits 3 when one is gone.
 Exit codes: 3 setup, 4 project not allowed by the via.json outbound allow-list, 5 no UI changes, 6 too large,
 7 likely secret, 8 bad screenshots, 9 the Argon call failed.
 """
@@ -96,7 +97,9 @@ def main(argv):
 
     if check:
         gc.go_to_root()
-        gc.plan_route()
+        route = gc.plan_route()
+        if route["agy"]:
+            gc.check_pins()
         return
 
     gc.check_range(rng)

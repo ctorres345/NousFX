@@ -37,7 +37,7 @@ MAX_SHOT_BYTES = 12000000
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 FALLBACK = 10
 MODEL = "gemini-4-argon"
-AGY_MODEL = "gemini-4-argon-medium"
+AGY_MODEL = "gemini-4-neon-high"
 ARGON_TIMEOUT = 300
 
 # Same pattern as via_setup.py and via_run.py. Each script ships alone, so the copies stay.
