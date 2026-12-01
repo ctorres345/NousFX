@@ -42,6 +42,7 @@ case "$1" in
 esac
 """
 AGY = """#!/bin/sh
+if [ "$1" = models ]; then printf 'gemini-4-neon-high\\tHigh\\ngemini-4-neon-medium\\tMedium\\n'; exit 0; fi
 printf '%s\\n' "$@" > "$HOME/agy-args.log"
 cat diff.txt > "$HOME/agy-sent.log"
 echo '{"conversation_id": "abcdef12-3456", "status": "SUCCESS", "response": "NO FINDINGS", "usage": {}}'

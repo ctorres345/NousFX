@@ -29,11 +29,16 @@ import secret_patterns  # noqa: E402
 HERE = os.path.dirname(os.path.realpath(__file__))
 CLI_VERSION = "0.4.5"
 MODEL = "gemini-4-argon"
-AGY_MODEL = "gemini-4-argon-medium"
+AGY_MODEL = "gemini-4-neon-high"
 AGY_MODEL_ARG_RE = re.compile(r"gemini-[a-z0-9.-]{1,60}")
 AGY_TIMEOUT = 600
 VIA_TIMEOUT = 30  # seconds for a via_outbound.py answer; it reads one small file and runs one git call
 VIA_SCRIPTS = os.path.join(HERE, "..", "..", "..", "..", "plugins", "via", "scripts")
+MODELS_TIMEOUT_SECONDS = 30
+MODELS_PROCESS_LIMIT_SECONDS = 2 * MODELS_TIMEOUT_SECONDS + 30
+PINS = (("claude/skills/gemini-review/scripts/gemini_common.py", os.path.realpath(__file__), "AGY_MODEL"),
+        ("plugins/via/scripts/via_second_opinion.py", os.path.join(VIA_SCRIPTS, "via_second_opinion.py"), "AGY_MODEL"),
+        ("plugins/via/scripts/via_agy_call.py", os.path.join(VIA_SCRIPTS, "via_agy_call.py"), "MODEL"))
 TIER_PY = os.path.join(HERE, "..", "..", "review-loop", "scripts", "tier.py")
 MAX_BYTES = 200000  # the most diff text one call may send
 STRIP_ENV = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -253,6 +258,47 @@ def plan_route():
         stop(4, "Stopped: the allow-list entry names no gemini_code_paths. Nothing was sent.")
     route["paths"] = paths
     return route
+
+
+def read_pins():
+    """[(model, "file:line")] of the pinned agy models, read from the source so the line is the real one."""
+    pins = []
+    for shown, path, name in PINS:
+        found = None
+        try:
+            with open(path, encoding="utf-8") as f:
+                for number, line in enumerate(f, 1):
+                    found = re.match(r'%s = "([^"]+)"' % name, line)
+                    if found:
+                        pins.append((found.group(1), "%s:%d" % (shown, number)))
+                        break
+        except (OSError, ValueError):
+            pass
+        if not found:
+            stop(3, "Stopped: no pinned %s could be read in %s. Nothing was sent." % (name, shown))
+    return pins
+
+
+def check_pins():
+    """Stops with exit 3 when `agy models` does not list a pinned agy model (NFX-331). A list that cannot be read
+    proves nothing about the models, so it is only a note, and so is agy missing, signed out or at its limit."""
+    pins = read_pins()
+    r = _via("via_agy_call.py", "models", "--project", os.getcwd(), "--timeout", str(MODELS_TIMEOUT_SECONDS),
+             timeout=MODELS_PROCESS_LIMIT_SECONDS)
+    said = os.fsdecode(r.stderr).strip() if r else "It did not answer."
+    if r and r.returncode in (21, 22):
+        sys.stderr.write("Note: the pinned agy models were not checked. %s\n" % said)
+        return
+    try:
+        models = json.loads(r.stdout)["models"] if r and r.returncode == 0 else None
+    except (ValueError, KeyError, TypeError):
+        models = None
+    if not isinstance(models, list) or not models:
+        sys.stderr.write("Note: could not read the `agy models` list, so the pinned models were not checked. %s\n" % said)
+        return
+    gone = ["%s (pinned at %s)" % pin for pin in pins if pin[0] not in models]
+    if gone:
+        stop(3, "Stopped: not listed by `agy models`: %s. Nothing was sent." % ", ".join(gone))
 
 
 def outside_paths(paths, rng=None):

@@ -33,6 +33,18 @@ case "$1" in
 esac
 """
 AGY = """#!/bin/sh
+if [ "$1" = models ]; then
+  echo models >> "$HOME/agy-models-calls.log"
+  case "$(cat "$HOME/agy-mode" 2>/dev/null)" in
+    limit) echo "Error: RESOURCE_EXHAUSTED: quota exceeded" >&2; exit 1 ;;
+    signed-out) echo "Error: not authenticated, please sign in" >&2; exit 1 ;;
+    fail) echo "Error: model crashed" >&2; exit 3 ;;
+    slow) sleep 10 ;;
+  esac
+  echo "Fetching available models..." >&2
+  cat "$HOME/agy-models"
+  exit 0
+fi
 printf '%s\\n' "$@" > "$HOME/agy-args.log"
 ls > "$HOME/agy-files.log"
 cat diff.txt > "$HOME/agy-sent.log"
@@ -45,7 +57,7 @@ echo '{"conversation_id": "abcdef12-3456", "status": "SUCCESS", "response": "NO 
 """
 
 
-class ArgonReviewTest(unittest.TestCase):
+class ArgonCase(unittest.TestCase):
     CLI_NAME = "gemini-api"
     PLATFORM_ARGS = []
     SLOW_CASES = True  # the via_outbound.py limit does not depend on the platform, so its slow cases run once
@@ -101,6 +113,16 @@ class ArgonReviewTest(unittest.TestCase):
         with open(path) as f:
             return f.read()
 
+    def stub_agy(self, mode=""):
+        path = os.path.join(self.home, ".local", "bin", "agy")
+        with open(path, "w") as f:
+            f.write(AGY)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        with open(os.path.join(self.home, "agy-mode"), "w") as f:
+            f.write(mode)
+
+
+class ArgonReviewTest(ArgonCase):
     def test_a_project_not_on_the_allow_list_stops_with_exit_4_and_sends_nothing(self):
         self.config({})
         r = self.run_script()
@@ -180,14 +202,6 @@ class ArgonReviewTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIsNone(self.logged("args.log"))
 
-    def stub_agy(self, mode=""):
-        path = os.path.join(self.home, ".local", "bin", "agy")
-        with open(path, "w") as f:
-            f.write(AGY)
-        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
-        with open(os.path.join(self.home, "agy-mode"), "w") as f:
-            f.write(mode)
-
     def test_a_project_that_lists_agy_reviews_through_agy_and_never_calls_the_billed_key(self):
         self.stub_agy()
         self.config({KEY: {"destinations": ["agy", "gemini"], "gemini_code_paths": ["ui/"]}})
@@ -203,7 +217,7 @@ class ArgonReviewTest(unittest.TestCase):
         self.assertIn("ui/Seen.kt", sent)
         self.assertNotIn("other/Private.kt", sent)
         args = self.logged("agy-args.log")
-        self.assertIn("gemini-4-argon-medium", args)
+        self.assertIn("gemini-4-neon-high", args)
         self.assertIn("read no other file", args.lower())
 
     def test_agy_alone_is_enough_without_a_gemini_key(self):
@@ -340,6 +354,130 @@ class ArgonReviewTest(unittest.TestCase):
     def test_no_reference_to_the_old_allow_list_file_remains_in_the_script(self):
         with open(SCRIPT) as f:
             self.assertNotIn("argon-" + "repos", f.read())  # the retired allow-list file's name
+
+
+class PinnedModelTest(ArgonCase):
+    """`--check` on the agy route compares the pinned agy models with `agy models` (NFX-331)."""
+    LISTED = ("gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+              "claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n")
+    PINS = (("claude/skills/gemini-review/scripts/gemini_common.py", 'AGY_MODEL = "gemini-4-neon-high"'),
+            ("plugins/via/scripts/via_second_opinion.py", 'AGY_MODEL = "gemini-4-neon-high"'),
+            ("plugins/via/scripts/via_agy_call.py", 'MODEL = "gemini-4-neon-medium"'))
+
+    def check(self, models=LISTED, mode="", dests=("agy", "gemini"), script=SCRIPT):
+        self.stub_agy(mode)
+        with open(os.path.join(self.home, "agy-models"), "w", newline="") as f:
+            f.write(models)
+        self.config({KEY: {"destinations": list(dests), "gemini_code_paths": ["ui/"]}})
+        return self.argon(script, "--check")
+
+    def where(self, i):
+        """file:line of pin i, found in the source by its exact text."""
+        path, text = self.PINS[i]
+        with open(os.path.join(REPO_ROOT, *path.split("/"))) as f:
+            lines = f.read().split("\n")
+        self.assertEqual(lines.count(text), 1, "%s in %s" % (text, path))
+        return "%s:%d" % (path, lines.index(text) + 1)
+
+    def assert_unreadable_list_is_only_a_note(self, r):
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not read the `agy models` list", r.stderr)
+        self.assertNotIn("not listed", r.stderr)
+
+    def test_every_pin_listed_passes_quietly_and_sends_no_prompt(self):
+        r = self.check()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.logged("agy-models-calls.log").split(), ["models"])
+        self.assertIsNone(self.logged("agy-args.log"))
+        self.assertIsNone(self.logged("args.log"))
+
+    def test_a_missing_review_model_names_both_review_pins(self):
+        r = self.check("gemini-4-neon-medium\tGemini 4 Neon (Medium)\n")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("gemini-4-neon-high", r.stderr)
+        self.assertIn("not listed", r.stderr)
+        self.assertIn(self.where(0), r.stderr)
+        self.assertIn(self.where(1), r.stderr)
+        self.assertNotIn(self.where(2), r.stderr)
+        self.assertIsNone(self.logged("args.log"))
+
+    def test_a_missing_agy_call_default_is_named_alone(self):
+        r = self.check("gemini-4-neon-high\tGemini 4 Neon (High)\n")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("gemini-4-neon-medium", r.stderr)
+        self.assertIn(self.where(2), r.stderr)
+        self.assertNotIn(self.where(0), r.stderr)
+
+    def test_a_project_that_lists_only_agy_is_checked_too(self):
+        self.assertEqual(self.check("gemini-4-neon-high\tx\n", dests=("agy",)).returncode, 3)
+
+    def test_the_match_is_exact(self):
+        r = self.check("gemini-4-neon-high-x\tOther\ngemini-4-neon-mediu\tOther\n"
+                       "gemini-4-carbon-low\tlike gemini-4-neon-high gemini-4-neon-medium\n")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        for i in range(3):
+            self.assertIn(self.where(i), r.stderr)
+
+    def test_windows_line_ends_are_read(self):
+        self.assertEqual(self.check(self.LISTED.replace("\n", "\r\n")).returncode, 0)
+        self.assertEqual(self.check("gemini-4-neon-high\r\ngemini-4-neon-medium\r\n").returncode, 0)
+
+    def test_without_agy_installed_the_check_passes_and_names_no_model(self):
+        self.config({KEY: {"destinations": ["agy", "gemini"], "gemini_code_paths": ["ui/"]}})
+        r = self.argon(SCRIPT, "--check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("not listed", r.stderr)
+        self.assertIn("not installed", r.stderr)
+
+    def test_signed_out_or_at_the_limit_the_check_passes_and_names_no_model(self):
+        for mode, said in (("signed-out", "not signed in"), ("limit", "subscription limit")):
+            with self.subTest(mode=mode):
+                r = self.check(mode=mode)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(said, r.stderr)
+                self.assertNotIn("not listed", r.stderr)
+                self.assertNotIn("could not read", r.stderr)
+
+    def test_a_failing_agy_models_is_an_unreadable_list(self):
+        self.assert_unreadable_list_is_only_a_note(self.check(mode="fail"))
+
+    def test_output_with_no_model_id_is_an_unreadable_list(self):
+        for models in ("", "No models\n", "- gemini-4-neon-low\n", '["gemini-4-neon-low"]\n', "Gemini 4 Neon (Low)\n"):
+            with self.subTest(models=models):
+                self.assert_unreadable_list_is_only_a_note(self.check(models))
+
+    def test_agy_models_is_not_called_on_the_billed_route(self):
+        r = self.check("", dests=("gemini",))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIsNone(self.logged("agy-models-calls.log"))
+
+    def copy_with_limits(self, agy_seconds, process_seconds):
+        """A copy of the scripts with other time limits. Returns the copy's argon_review.py."""
+        top = os.path.join(self.tmp, "copy")
+        for folder in ("claude/skills/gemini-review", "plugins/via/scripts"):
+            shutil.copytree(os.path.join(REPO_ROOT, *folder.split("/")), os.path.join(top, *folder.split("/")),
+                            ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        scripts = os.path.join(top, "claude", "skills", "gemini-review", "scripts")
+        common = os.path.join(scripts, "gemini_common.py")
+        with open(common) as f:
+            text = f.read()
+        for name, value, new in (("MODELS_TIMEOUT_SECONDS", "30", agy_seconds),
+                                 ("MODELS_PROCESS_LIMIT_SECONDS", "2 * MODELS_TIMEOUT_SECONDS + 30", process_seconds)):
+            self.assertIn("\n%s = %s\n" % (name, value), text)
+            text = text.replace("\n%s = %s\n" % (name, value), "\n%s = %d\n" % (name, new))
+        with open(common, "w") as f:
+            f.write(text)
+        return os.path.join(scripts, "argon_review.py")
+
+    def test_agy_models_that_does_not_answer_in_time_is_an_unreadable_list(self):
+        r = self.check(mode="slow", script=self.copy_with_limits(agy_seconds=1, process_seconds=30))
+        self.assert_unreadable_list_is_only_a_note(r)
+        self.assertIn("agy did not answer within 1 s", r.stderr)
+
+    def test_a_models_call_that_is_stopped_from_outside_is_an_unreadable_list(self):
+        r = self.check(mode="slow", script=self.copy_with_limits(agy_seconds=30, process_seconds=2))
+        self.assert_unreadable_list_is_only_a_note(r)
+        self.assertIn("It did not answer.", r.stderr)
 
 
 class ArgonReviewWindowsTest(ArgonReviewTest):
