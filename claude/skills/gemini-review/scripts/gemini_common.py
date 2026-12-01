@@ -34,7 +34,8 @@ AGY_MODEL_ARG_RE = re.compile(r"gemini-[a-z0-9.-]{1,60}")
 AGY_TIMEOUT = 600
 VIA_TIMEOUT = 30  # seconds for a via_outbound.py answer; it reads one small file and runs one git call
 VIA_SCRIPTS = os.path.join(HERE, "..", "..", "..", "..", "plugins", "via", "scripts")
-MODELS_TIMEOUT = 30  # seconds for `agy models`, which makes one network call
+MODELS_TIMEOUT_SECONDS = 30
+MODELS_PROCESS_LIMIT_SECONDS = 2 * MODELS_TIMEOUT_SECONDS + 30
 PINS = (("claude/skills/gemini-review/scripts/gemini_common.py", os.path.realpath(__file__), "AGY_MODEL"),
         ("plugins/via/scripts/via_second_opinion.py", os.path.join(VIA_SCRIPTS, "via_second_opinion.py"), "AGY_MODEL"),
         ("plugins/via/scripts/via_agy_call.py", os.path.join(VIA_SCRIPTS, "via_agy_call.py"), "MODEL"))
@@ -282,8 +283,8 @@ def check_pins():
     """Stops with exit 3 when `agy models` does not list a pinned agy model (NFX-331). A list that cannot be read
     proves nothing about the models, so it is only a note, and so is agy missing, signed out or at its limit."""
     pins = read_pins()
-    r = _via("via_agy_call.py", "models", "--project", os.getcwd(), "--timeout", str(MODELS_TIMEOUT),
-             timeout=MODELS_TIMEOUT * 2 + 30)  # its own wait is up to twice the limit
+    r = _via("via_agy_call.py", "models", "--project", os.getcwd(), "--timeout", str(MODELS_TIMEOUT_SECONDS),
+             timeout=MODELS_PROCESS_LIMIT_SECONDS)
     said = os.fsdecode(r.stderr).strip() if r else "It did not answer."
     if r and r.returncode in (21, 22):
         sys.stderr.write("Note: the pinned agy models were not checked. %s\n" % said)

@@ -39,7 +39,7 @@ if [ "$1" = models ]; then
     limit) echo "Error: RESOURCE_EXHAUSTED: quota exceeded" >&2; exit 1 ;;
     signed-out) echo "Error: not authenticated, please sign in" >&2; exit 1 ;;
     fail) echo "Error: model crashed" >&2; exit 3 ;;
-    slow) sleep 60 ;;
+    slow) sleep 10 ;;
   esac
   echo "Fetching available models..." >&2
   cat "$HOME/agy-models"
@@ -364,12 +364,12 @@ class PinnedModelTest(ArgonCase):
             ("plugins/via/scripts/via_second_opinion.py", 'AGY_MODEL = "gemini-4-neon-high"'),
             ("plugins/via/scripts/via_agy_call.py", 'MODEL = "gemini-4-neon-medium"'))
 
-    def check(self, models=LISTED, mode="", dests=("agy", "gemini")):
+    def check(self, models=LISTED, mode="", dests=("agy", "gemini"), script=SCRIPT):
         self.stub_agy(mode)
         with open(os.path.join(self.home, "agy-models"), "w", newline="") as f:
             f.write(models)
         self.config({KEY: {"destinations": list(dests), "gemini_code_paths": ["ui/"]}})
-        return self.argon(SCRIPT, "--check")
+        return self.argon(script, "--check")
 
     def where(self, i):
         """file:line of pin i, found in the source by its exact text."""
@@ -379,8 +379,8 @@ class PinnedModelTest(ArgonCase):
         self.assertEqual(lines.count(text), 1, "%s in %s" % (text, path))
         return "%s:%d" % (path, lines.index(text) + 1)
 
-    def assert_unreadable(self, r):
-        self.assertEqual(r.returncode, 0, r.stderr)  # a list that cannot be read proves nothing about the models
+    def assert_unreadable_list_is_only_a_note(self, r):
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("could not read the `agy models` list", r.stderr)
         self.assertNotIn("not listed", r.stderr)
 
@@ -439,24 +439,45 @@ class PinnedModelTest(ArgonCase):
                 self.assertNotIn("could not read", r.stderr)
 
     def test_a_failing_agy_models_is_an_unreadable_list(self):
-        self.assert_unreadable(self.check(mode="fail"))
+        self.assert_unreadable_list_is_only_a_note(self.check(mode="fail"))
 
     def test_output_with_no_model_id_is_an_unreadable_list(self):
         for models in ("", "No models\n", "- gemini-4-neon-low\n", '["gemini-4-neon-low"]\n', "Gemini 4 Neon (Low)\n"):
             with self.subTest(models=models):
-                self.assert_unreadable(self.check(models))
+                self.assert_unreadable_list_is_only_a_note(self.check(models))
 
     def test_agy_models_is_not_called_on_the_billed_route(self):
         r = self.check("", dests=("gemini",))
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertIsNone(self.logged("agy-models-calls.log"))
 
-    def test_agy_models_that_does_not_answer_in_time_fails_with_exit_1(self):
-        self.check(mode="slow", dests=("gemini",))  # only writes the stub: this route never calls it
-        call = os.path.join(REPO_ROOT, "plugins", "via", "scripts", "via_agy_call.py")
-        r = self.argon(call, "models", "--timeout", "1")
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("did not answer", r.stderr)
+    def copy_with_limits(self, agy_seconds, process_seconds):
+        """A copy of the scripts with other time limits. Returns the copy's argon_review.py."""
+        top = os.path.join(self.tmp, "copy")
+        for folder in ("claude/skills/gemini-review", "plugins/via/scripts"):
+            shutil.copytree(os.path.join(REPO_ROOT, *folder.split("/")), os.path.join(top, *folder.split("/")),
+                            ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        scripts = os.path.join(top, "claude", "skills", "gemini-review", "scripts")
+        common = os.path.join(scripts, "gemini_common.py")
+        with open(common) as f:
+            text = f.read()
+        for name, value, new in (("MODELS_TIMEOUT_SECONDS", "30", agy_seconds),
+                                 ("MODELS_PROCESS_LIMIT_SECONDS", "2 * MODELS_TIMEOUT_SECONDS + 30", process_seconds)):
+            self.assertIn("\n%s = %s\n" % (name, value), text)
+            text = text.replace("\n%s = %s\n" % (name, value), "\n%s = %d\n" % (name, new))
+        with open(common, "w") as f:
+            f.write(text)
+        return os.path.join(scripts, "argon_review.py")
+
+    def test_agy_models_that_does_not_answer_in_time_is_an_unreadable_list(self):
+        r = self.check(mode="slow", script=self.copy_with_limits(agy_seconds=1, process_seconds=30))
+        self.assert_unreadable_list_is_only_a_note(r)
+        self.assertIn("agy did not answer within 1 s", r.stderr)
+
+    def test_a_models_call_that_is_stopped_from_outside_is_an_unreadable_list(self):
+        r = self.check(mode="slow", script=self.copy_with_limits(agy_seconds=30, process_seconds=2))
+        self.assert_unreadable_list_is_only_a_note(r)
+        self.assertIn("It did not answer.", r.stderr)
 
 
 class ArgonReviewWindowsTest(ArgonReviewTest):

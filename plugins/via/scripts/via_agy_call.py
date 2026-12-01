@@ -37,7 +37,6 @@ import via_home  # noqa: E402
 
 MODEL = "gemini-4-neon-medium"
 MODEL_ID = re.compile(r"gemini-[a-z0-9.-]+")
-NOT_INSTALLED = "agy is not installed or not on PATH. Install the Antigravity CLI and sign in, then try again"
 NO_SHELL = ("Do not run shell commands, do not read, write or delete any file, and do not use any tool except "
             "generate_image (or the image-generator subagent that runs it) when an image is asked for. Answer "
             "in plain text.")
@@ -107,11 +106,14 @@ def agy_env():
     return {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k) and not CLOUD_ENV.match(k)}
 
 
-def run_agy(agy, args, timeout, files):
-    """Runs agy with args in a temp folder holding files, and returns its stdout. Raises AgyError when it does not
-    answer in time or fails."""
+def run_agy(args, timeout, files, skip):
+    """Runs agy with args in a temp folder holding files, and returns its stdout. Raises AgyError when it is not
+    installed, does not answer in time or fails."""
     if not 1 <= timeout <= 1800:
         raise AgyError("the timeout must be 1 to 1800 seconds")
+    agy = find_agy(skip)
+    if not agy:
+        raise AgyUnavailable("agy is not installed or not on PATH. Install the Antigravity CLI and sign in, then try again")
     cwd = tempfile.mkdtemp(prefix="via-agy-")  # agy never sees the repo
     logs = tempfile.mkdtemp(prefix="via-agy-out-")  # output goes to files: a helper holding a pipe cannot stall us
     old = {}
@@ -150,25 +152,21 @@ def run_agy(agy, args, timeout, files):
             signal.signal(sig, handler)
         shutil.rmtree(cwd, ignore_errors=True)
         shutil.rmtree(logs, ignore_errors=True)
-    code = proc.returncode
     said = err.strip()[-400:]  # only agy's own stderr: stdout can echo the prompt or the model's text
-    if code != 0:
+    if proc.returncode != 0:
         if LIMIT.search(said):
             raise AgyLimit("the subscription limit is reached; try again later. agy said: %s" % said)
         if SIGNED_OUT.search(said):
             raise AgyUnavailable("agy is not signed in. Run agy once and sign in with your Google account. agy said: %s"
                                  % said)
-        raise AgyError("agy failed (exit %d): %s" % (code, said or out.strip()[-400:] or "no output"))
+        raise AgyError("agy failed (exit %d): %s" % (proc.returncode, said or out.strip()[-400:] or "no output"))
     return out
 
 
 def list_models(timeout, skip=()):
     """The gemini- model ids `agy models` lists. Raises AgyError when the list cannot be read."""
-    agy = find_agy(skip)
-    if not agy:
-        raise AgyUnavailable(NOT_INSTALLED)
-    ids = [line.split(None, 1)[0] for line in run_agy(agy, ["models"], timeout, {}).splitlines() if line[:1].strip()]
-    ids = [i for i in ids if MODEL_ID.fullmatch(i)]
+    out = run_agy(["models"], timeout, {}, skip)
+    ids = [i for i in (re.split(r"\s", line, maxsplit=1)[0] for line in out.splitlines()) if MODEL_ID.fullmatch(i)]
     if not ids:
         raise AgyError("no model id could be read from `agy models`")
     return ids
@@ -185,12 +183,9 @@ def call(prompt, timeout, model=MODEL, files=None, skip=(), draw=False):
     if sum(len(d) for d in files.values()) > MAX_FILES:
         raise AgyError("the files for agy are over %d bytes" % MAX_FILES)
     rules = (DRAW_WITH if draw else READ_ONLY) % ", ".join(sorted(files)) if files else NO_SHELL
-    agy = find_agy(skip)
-    if not agy:
-        raise AgyUnavailable(NOT_INSTALLED)
-    out = run_agy(agy, ["-p", rules + "\n\n" + prompt, "--model", model, "--output-format", "json",
-                        "--print-timeout", "%ds" % timeout, "--disable-slash-commands", "--settings", SETTINGS],
-                  timeout, files)
+    out = run_agy(["-p", rules + "\n\n" + prompt, "--model", model, "--output-format", "json",
+                   "--print-timeout", "%ds" % timeout, "--disable-slash-commands", "--settings", SETTINGS],
+                  timeout, files, skip)
     try:
         reply = json.loads(out)
     except ValueError:
