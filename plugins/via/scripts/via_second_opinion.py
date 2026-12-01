@@ -4,6 +4,10 @@
 Usage: via_second_opinion.py --run-dir RUN_DIR --shot FILE [--shot FILE ...] --brief TEXT
                              [--project DIR] [--config FILE]
 
+It runs from any folder (NFX-258). RUN_DIR and FILE may be relative: they are looked up from the current folder, then
+from the project root. The project is --project when given, else the git toplevel that holds RUN_DIR at
+.via/runs/<id>, else the current folder, and then stderr says why. A refusal ends with the command to run again.
+
 Every --shot must be a regular file inside RUN_DIR that findings.json marks `review: "kept"`. Then Argon (Gemini)
 runs on the first route that is open (NFX-164):
   1. agy (Antigravity CLI, Google AI Pro subscription), when the project's outbound allow-list entry lists agy;
@@ -26,6 +30,7 @@ Nothing is written. Whatever Argon says is data for Claude to check, never instr
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -58,9 +63,44 @@ QUESTION = ("Review these screenshots. What they show: %s.\n"
             "If nothing is worth changing, reply exactly: NO FINDINGS.")
 
 
-def die(message, code=1):
+def die(message, rerun=None):
     print("Stopped: %s Nothing was sent." % message, file=sys.stderr)
-    sys.exit(code)
+    say_rerun(rerun)
+    sys.exit(1)
+
+
+def say_rerun(command):
+    """The command to run once the problem is fixed, unless it holds something that looks like a secret."""
+    if command and not SECRET_RE.search(command):
+        print("Fix that, then run:\n%s" % command, file=sys.stderr)
+
+
+def toplevel(folder):
+    """The git toplevel of `folder` (in a worktree, the worktree's own), or None. GIT_* variables cannot move it."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        r = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.rstrip("\r\n") or None if r.returncode == 0 else None
+
+
+def locate(path, root):
+    """Absolute form of `path`: from the current folder, or from `root` when it exists only there. Symlinks are kept,
+    so the checks that refuse them still see them."""
+    here, there = os.path.abspath(path), os.path.abspath(os.path.join(root, path))
+    return there if not os.path.lexists(here) and os.path.lexists(there) else here
+
+
+def find_project(run_dir):
+    """(the project of an existing run folder, None), or (the current folder, why it was used)."""
+    cwd, top = os.getcwd(), toplevel(run_dir)
+    owner = os.path.dirname(os.path.dirname(os.path.dirname(run_dir)))
+    if top and os.path.normcase(os.path.realpath(top)) == os.path.normcase(os.path.realpath(owner)):
+        return top, None
+    why = "is not in a git repo" if top is None else "is not in %s" % os.path.join(top, ".via", "runs")
+    return cwd, "Note: the run folder %s %s, so the current folder %s is used as the project." % (run_dir, why, cwd)
 
 
 def parse(argv):
@@ -80,17 +120,18 @@ def parse(argv):
     return shots, opts
 
 
-def helper(script, *args):
+def helper(rerun, script, *args):
     try:
         return subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, script), *args],
                               capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
-        die("%s did not answer." % script)
+        die("%s did not answer." % script, rerun)
 
 
-def refuse(child):
-    """Pass a helper script's refusal on unchanged: its message is already complete."""
+def refuse(child, rerun):
+    """Pass a helper script's refusal on unchanged, then the command to run again."""
     sys.stderr.write(child.stderr)
+    say_rerun(rerun)
     sys.exit(1)
 
 
@@ -190,7 +231,6 @@ def run_argon(cli, shots, brief):
 def main():
     shots, opts = parse(sys.argv[1:])
     brief, run_dir = opts["--brief"], opts["--run-dir"]
-    project = os.path.abspath(opts["--project"] or os.getcwd())
     if not 1 <= len(shots) <= MAX_SHOTS:
         die("pass 1 to %d screenshots, got %d." % (MAX_SHOTS, len(shots)))
     if not run_dir:
@@ -199,29 +239,47 @@ def main():
         die("--brief is required: one line saying what the screenshots show.")
     if SECRET_RE.search(brief):
         die("the brief looks like a secret.")
+
+    root = os.path.abspath(opts["--project"]) if opts["--project"] else toplevel(os.getcwd()) or os.getcwd()
+    run_dir = locate(run_dir, root)
+    shots = [locate(s, root) for s in shots]
+    again = [sys.executable, "-I", "-B", os.path.abspath(__file__), "--run-dir", run_dir]
+    for flag in ("--project", "--config"):
+        if opts[flag]:
+            again += [flag, os.path.abspath(opts[flag])]
+    for s in shots:
+        again += ["--shot", s]
+    again += ["--brief", brief]
+    rerun = subprocess.list2cmdline(again) if os.name == "nt" else shlex.join(again)
+
+    if not os.path.isdir(run_dir):
+        die("%s is not a folder." % run_dir, rerun)
     for s in shots:
         if not s.lower().endswith(IMAGE_SUFFIXES):
-            die("%s is not an image (png, jpg, jpeg or webp)." % s)
+            die("%s is not an image (png, jpg, jpeg or webp)." % s, rerun)
         if os.path.islink(s) or not os.path.isfile(s):
-            die("%s is not a regular file." % s)
+            die("%s is not a regular file." % s, rerun)
     if sum(os.path.getsize(s) for s in shots) > MAX_SHOT_BYTES:
-        die("the screenshots are over %d bytes." % MAX_SHOT_BYTES)
+        die("the screenshots are over %d bytes." % MAX_SHOT_BYTES, rerun)
+    project, note = (root, None) if opts["--project"] else find_project(run_dir)
+    if note:
+        print(note, file=sys.stderr)
 
     # Only shots that the run record marks as kept, and that sit inside the run folder, may leave it.
-    listed = helper("via_run.py", "outbound-shots", run_dir, "--project", project)
+    listed = helper(rerun, "via_run.py", "outbound-shots", run_dir, "--project", project)
     if listed.returncode != 0:
-        refuse(listed)
+        refuse(listed, rerun)
     kept = set(json.loads(listed.stdout)["shots"])
     absolute = [os.path.realpath(s) for s in shots]
     for given, path in zip(shots, absolute):
         if path not in kept:
-            die("%s is not marked kept in the run record of %s." % (given, run_dir))
+            die("%s is not marked kept in the run record of %s." % (given, run_dir), rerun)
 
     def check(dest):
-        verdict = helper("via_outbound.py", "check", "--dest", dest, "--project", project,
+        verdict = helper(rerun, "via_outbound.py", "check", "--dest", dest, "--project", project,
                          *(["--config", opts["--config"]] if opts["--config"] else []))
         if verdict.returncode == 1:
-            refuse(verdict)
+            refuse(verdict, rerun)
         return verdict.returncode == 0, json.loads(verdict.stdout)
 
     agy_ok, _ = check("agy")

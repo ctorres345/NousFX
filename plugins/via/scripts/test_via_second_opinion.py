@@ -8,6 +8,7 @@ file and a stub `gemini-api`. PATH holds only the system folders, so a real gemi
 """
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -106,6 +107,12 @@ class ViaSecondOpinionTest(unittest.TestCase):
             args += ["--brief", brief]
         return subprocess.run([th.python(self.home), "-I", "-B", SCRIPT, *args], capture_output=True, text=True,
                               cwd=self.elsewhere, env={"PATH": "/usr/bin:/bin", **th.env(self.home)})
+
+    def run_at(self, cwd, *args, brief="Home screen of the sample app."):
+        """Like run_cli, but from `cwd` and with only the paths the test passes."""
+        return subprocess.run([th.python(self.home), "-I", "-B", SCRIPT, "--config", self.config, "--brief", brief,
+                               *args], capture_output=True, text=True, cwd=cwd,
+                              env={"PATH": "/usr/bin:/bin", **th.env(self.home)})
 
     def logged(self, name):
         path = os.path.join(self.home, name)
@@ -277,6 +284,140 @@ class ViaSecondOpinionTest(unittest.TestCase):
         before = (sorted(os.listdir(self.run_dir)), sorted(os.listdir(self.project)))
         self.run_cli([self.shot(0), self.shot(1)])
         self.assertEqual((sorted(os.listdir(self.run_dir)), sorted(os.listdir(self.project))), before)
+
+    def test_from_the_run_folder_the_answer_is_the_same_as_from_the_repo_root(self):
+        self.stub()
+        root = self.run_at(self.project, "--run-dir", self.run_dir, "--shot", self.shot(0))
+        self.assertEqual(root.returncode, 0, root.stderr)
+        for run_dir, shot in ((self.run_dir, self.shot(0)), (".", self.names[0])):
+            with self.subTest(run_dir=run_dir):
+                inside = self.run_at(self.run_dir, "--run-dir", run_dir, "--shot", shot)
+                self.assertEqual((inside.returncode, inside.stdout, inside.stderr), (0, root.stdout, root.stderr))
+                self.assertIn("-i " + os.path.realpath(self.shot(0)), self.logged("args.log"))
+
+    def test_relative_run_folder_and_shot_paths_work(self):
+        self.stub()
+        sub = os.path.join(self.project, "app", "ui")
+        os.makedirs(sub)
+        from_root = os.path.relpath(self.run_dir, self.project)
+        for cwd, run_dir in ((self.project, from_root), (sub, os.path.relpath(self.run_dir, sub)),
+                             (sub, from_root), (self.run_dir, from_root),
+                             (self.elsewhere, os.path.relpath(self.run_dir, self.elsewhere))):
+            with self.subTest(cwd=cwd, run_dir=run_dir):
+                r = self.run_at(cwd, "--run-dir", run_dir, "--shot", os.path.join(run_dir, self.names[0]))
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertIn("-i " + os.path.realpath(self.shot(0)), self.logged("args.log"))
+
+    def test_a_relative_run_folder_is_also_looked_up_in_an_explicit_project(self):
+        self.stub()
+        run_dir = os.path.relpath(self.run_dir, self.project)
+        r = self.run_at(self.elsewhere, "--project", self.project, "--run-dir", run_dir,
+                        "--shot", os.path.join(run_dir, self.names[0]))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_an_unknown_state_error_lists_the_states_and_the_rerun_command(self):
+        self.stub()
+        record = os.path.join(self.run_dir, "findings.json")
+        with open(record) as f:
+            rec = json.load(f)
+        rec["screenshots"][0]["state"] = "hover"
+        with open(record, "w") as f:
+            json.dump(rec, f)
+        r = self.run_at(self.run_dir, "--run-dir", ".", "--shot", self.names[0], brief="Home screen, it's dark.")
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        for state in ("default", "empty", "error", "loading", "long", "offline"):
+            self.assertIn(state, r.stderr)
+        self.assertIsNone(self.logged("args.log"))
+        command = r.stderr.strip().splitlines()[-1]
+        rec["screenshots"][0]["state"] = "default"
+        with open(record, "w") as f:
+            json.dump(rec, f)
+        again = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.elsewhere,
+                               env={"PATH": "/usr/bin:/bin", **th.env(self.home)})
+        self.assertEqual(again.returncode, 0, command + again.stderr)
+
+    def test_a_path_that_is_not_found_names_the_command_to_run(self):
+        for run_dir, shot in (("nope", self.shot(0)), (self.run_dir, "nope.png")):
+            with self.subTest(run_dir=run_dir):
+                r = self.run_at(self.project, "--run-dir", run_dir, "--shot", shot)
+                self.assertEqual((r.returncode, r.stdout), (1, ""))
+                self.assertIn("via_second_opinion.py --run-dir", r.stderr.strip().splitlines()[-1])
+
+    def test_the_rerun_command_never_repeats_a_secret(self):
+        r = self.run_at(self.project, "--run-dir", self.run_dir, "--shot", self.shot(0), brief="key " + FAKE_KEY)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn(FAKE_KEY, r.stdout + r.stderr)
+
+    def test_a_run_folder_outside_git_uses_the_current_folder_and_says_why(self):
+        self.stub()
+        plain = os.path.join(self.elsewhere, "plain")
+        run_dir = os.path.join(plain, ".via", "runs", "20261103T000000Z")
+        shutil.copytree(self.run_dir, run_dir)
+        args = ("--run-dir", run_dir, "--shot", os.path.join(run_dir, self.names[0]))
+        out = self.fallback(self.run_at(plain, *args), "no git remote")
+        self.assertEqual(out["shots"], [os.path.realpath(args[3])])
+        r = self.run_at(self.project, *args)  # an allow-listed cwd never lends its entry to another folder's run
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIsNone(self.logged("args.log"))
+        for where in (plain, self.project):
+            note = self.run_at(where, *args).stderr
+            self.assertIn("not in a git repo", note)
+            self.assertIn("current folder", note)
+
+    def test_a_worktree_is_its_own_project_not_the_main_checkout(self):
+        self.stub()
+        self.git("-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "init")
+        tree = os.path.join(self.project, ".claude", "worktrees", "one")
+        self.git("worktree", "add", "-q", tree)
+        run_dir = os.path.join(tree, ".via", "runs", "20261104T000000Z")
+        shutil.copytree(self.run_dir, run_dir)
+        for cwd in (tree, run_dir, self.project, self.elsewhere):
+            with self.subTest(cwd=cwd):
+                r = self.run_at(cwd, "--run-dir", run_dir, "--shot", os.path.join(run_dir, self.names[0]))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("-i " + os.path.realpath(os.path.join(run_dir, self.names[0])), self.logged("args.log"))
+
+    def test_a_nested_repo_is_judged_by_its_own_allow_list_entry(self):
+        self.stub()
+        nested = os.path.join(self.project, "vendor", "lib")
+        run_dir = os.path.join(nested, ".via", "runs", "20261104T000000Z")
+        shutil.copytree(self.run_dir, run_dir)
+        subprocess.run(["git", "-C", nested, "init", "-q"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", nested, "remote", "add", "origin", "git@github.com:other/lib.git"], check=True,
+                       capture_output=True)
+        for cwd in (nested, run_dir, self.project):
+            with self.subTest(cwd=cwd):
+                self.fallback(self.run_at(cwd, "--run-dir", run_dir, "--shot", os.path.join(run_dir, self.names[0])),
+                              "github.com/other/lib is not on the allow-list")
+
+    def test_a_symlinked_via_folder_is_still_refused(self):
+        self.stub()
+        linked = os.path.join(self.elsewhere, "linked")
+        os.makedirs(linked)
+        subprocess.run(["git", "-C", linked, "init", "-q"], check=True, capture_output=True)
+        os.symlink(os.path.join(self.project, ".via"), os.path.join(linked, ".via"))
+        run_dir = os.path.join(linked, ".via", "runs", os.path.basename(self.run_dir))
+        r = self.run_at(linked, "--run-dir", run_dir, "--shot", os.path.join(run_dir, self.names[0]))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("symlink", r.stderr)
+        self.assertIsNone(self.logged("args.log"))
+
+    def test_a_run_in_a_subfolder_project_still_works_from_that_folder(self):
+        self.stub()
+        sub = os.path.join(self.project, "packages", "app")
+        run_dir = os.path.join(sub, ".via", "runs", "20261104T000000Z")
+        shutil.copytree(self.run_dir, run_dir)
+        r = self.run_at(sub, "--run-dir", run_dir, "--shot", os.path.join(run_dir, self.names[0]))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_git_dir_in_the_environment_does_not_move_the_project(self):
+        self.stub()
+        r = subprocess.run([th.python(self.home), "-I", "-B", SCRIPT, "--config", self.config, "--brief", "Home.",
+                            "--run-dir", ".", "--shot", self.names[0]], capture_output=True, text=True,
+                           cwd=self.run_dir, env={"PATH": "/usr/bin:/bin", **th.env(self.home),
+                                                  "GIT_WORK_TREE": self.elsewhere,
+                                                  "GIT_DIR": os.path.join(self.project, ".git")})
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":
