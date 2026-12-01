@@ -769,6 +769,167 @@ class ViaRunTest(unittest.TestCase):
         self.assertEqual((got["Reject me, reworded"]["id"], got["Reject me, reworded"]["status"]), (rid, "rejected"))
         self.assertEqual(summary["new"], 0)
 
+    # --- NFX-278: one refusal names every schema error ---
+
+    def schema_problems(self, rec):
+        """Merge a record that must be refused, and return the problem lines, without the header and the last line."""
+        text = json.dumps(rec)
+        run_dir = self.ok("init")["run_dir"]
+        path = os.path.join(run_dir, "findings.json")
+        write(path, text)
+        r = self.run_cli("merge", run_dir)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(read(path), text)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, LEDGER)))
+        lines = r.stderr.splitlines()
+        if len(lines) == 1:  # one problem: the wording from before NFX-278
+            self.assertRegex(lines[0], r"^Stopped: .+ Nothing was changed\.$")
+            return [lines[0][len("Stopped: "):-len(" Nothing was changed.")]]
+        self.assertRegex(lines[0], r"^Stopped: findings\.json has \d+ problems:$")
+        self.assertEqual(lines[-1], "Nothing was changed.")
+        shown = lines[1:-1]
+        more = re.fullmatch(r"and (\d+) more", shown[-1])
+        total = len(shown) - 1 + int(more.group(1)) if more else len(shown)
+        self.assertEqual(lines[0], "Stopped: findings.json has %d problems:" % total)
+        return shown
+
+    def test_all_schema_errors_of_a_finding_are_named_in_one_refusal(self):
+        bad = finding(location="app/Home.kt", verdict="maybe")  # the shape of ANI-203's first file
+        del bad["fix"]
+        self.assertEqual(self.schema_problems(record([bad])), [
+            "findings[0].fix must be non-empty text.",
+            "findings[0].location.file must be non-empty text.",
+            "findings[0].verdict must be one of real, unsure, wrong or null."])
+
+    def test_all_schema_errors_cover_coverage_prototype_and_token_cost(self):
+        entry = {"platform": "compose", "screen": "home", "entry": "x", "kind": "state", "captured": True}
+        self.assertEqual(self.schema_problems(record(
+            [finding(prototype={"anchor": "x", "variants": []}, group="")],
+            coverage=[5, entry, {**entry, "reason": 5}, {**entry, "kind": "nope", "reason": 5}],
+            prototype={"path": "/x.html", "published": True, "reason": 5},
+            token_cost=-1)), [
+            "coverage[0] needs platform, screen, entry, kind (matrix, note, preview, state) and a true/false captured.",
+            "coverage[2].reason must be text.",
+            "coverage[3] needs platform, screen, entry, kind (matrix, note, preview, state) and a true/false captured.",
+            "coverage[3].reason must be text.",
+            "prototype.path must be a relative .html path inside the run folder.",
+            "prototype.published is true but prototype.url is empty.",
+            "prototype.reason must be text.",
+            "token_cost must be a number of zero or more, or an object.",
+            "findings[0].group must be text.",
+            "findings[0].prototype.anchor must look like f1.",
+            "findings[0].prototype.variants must list 2 or 3 anchors like f1-v1."])
+
+    def test_all_schema_errors_keep_the_single_problem_line(self):
+        for rec, line in ((record([finding(severity="urgent")]), "findings[0].severity must be one of high, low, med."),
+                          (record([], skills=5), "skills must be an object."),
+                          (record([], screenshots=[self.shot(state="nope")]),
+                           "screenshots[0].state must be one of default, empty, error, loading, long, offline or left out.")):
+            with self.subTest(line):
+                self.assertEqual(self.schema_problems(rec), [line])
+
+    def test_screenshot_errors_together(self):
+        bad = self.shot(state="blank")  # the shape of ANI-221's file
+        del bad["redacted"]
+        self.assertEqual(self.schema_problems(record([], screenshots=[bad])), [
+            "screenshots[0] needs path, screen, theme, size and a true/false redacted.",
+            "screenshots[0].state must be one of default, empty, error, loading, long, offline or left out."])
+
+    def test_schema_wrong_types_refuse_without_a_traceback(self):
+        for rec, line in ((record([], mode=["x"]), "mode must be one of audit, check."),
+                          (record([], screenshots=5), "screenshots must be a list."),
+                          (record([], screenshots=None), "screenshots must be a list."),
+                          (record([], screenshots={}), "screenshots must be a list."),
+                          (record([], lessons=5), "lessons must be a list."),
+                          (record([], lessons=None), "lessons must be a list."),
+                          ([], "findings.json must be a JSON object."),
+                          (record({"a": 1}), "findings must be a list."),
+                          (record([5]), "findings[0] must be an object."),
+                          (record([], screenshots=[5]),
+                           "screenshots[0] needs path, screen, theme, size and a true/false redacted."),
+                          (record([finding(severity=["med"])]), "findings[0].severity must be one of high, low, med."),
+                          (record([finding(verdict={})]), "findings[0].verdict must be one of real, unsure, wrong or null."),
+                          (record([finding(route=[])]), "findings[0].route must be one of fix-now, reject, ticket or null."),
+                          (record([], screenshots=[self.shot(review=[])]),
+                           "screenshots[0].review must be one of dropped, kept or left out."),
+                          (record([finding(source=5)]), "findings[0].source must be non-empty text.")):
+            with self.subTest(line=line, rec=str(rec)[:60]):
+                self.assertEqual(self.schema_problems(rec), [line])
+
+    def test_schema_wrong_types_everywhere_at_once(self):
+        for wrong in (5, ["x"], {"x": 1}, True, None, 1.5):
+            with self.subTest(wrong=wrong):
+                keys = ("screen", "severity", "location", "rule", "issue", "fix", "source", "verdict", "route",
+                        "route_reason", "group", "ticket", "prototype")
+                shot = ("path", "screen", "theme", "size", "redacted", "review", "state", "font_scale", "direction",
+                        "source", "platform", "public", "emulator")
+                cover = ("platform", "screen", "entry", "kind", "captured", "reason")
+                rec = {k: wrong for k in ("version", "mode", "scope", "platforms", "held", "skills", "integrations")}
+                rec.update(findings=[{k: wrong for k in keys}, finding(location={"file": wrong, "line": wrong}),
+                                     finding(prototype={"anchor": wrong, "variants": wrong})],
+                           screenshots=[{k: wrong for k in shot}], coverage=[{k: wrong for k in cover}],
+                           prototype={k: wrong for k in ("path", "published", "url", "reason")},
+                           token_cost={"second_opinion": {k: wrong for k in ("who", "input_tokens", "output_tokens")}})
+                problems = self.schema_problems(rec)
+                for text in ("mode must be", "findings[0].screen", "findings[0].severity", "findings[1].location.file",
+                             "screenshots[0] needs", "coverage[0] needs", "prototype.path",
+                             "token_cost.second_opinion"):
+                    self.assertIn(text, "\n".join(problems))
+                lesson = {k: wrong for k in ("text", "source", "scope")}
+                self.assertEqual(self.schema_problems(record([], lessons=[lesson])),
+                                 ["lessons[0] needs text, source and scope project or general."])
+                top = self.schema_problems({**{k: wrong for k in rec}, "lessons": wrong})
+                self.assertIn("findings must be a list." if wrong != ["x"] else "findings[0] must be an object.", top)
+
+    def test_schema_error_cap(self):
+        def many(count):
+            return [finding(severity="urgent") for _ in range(count)]
+        lines = ["findings[%d].severity must be one of high, low, med." % i for i in range(20)]
+        self.assertEqual(self.schema_problems(record(many(25), skills=5)),
+                         ["skills must be an object.", *lines, "and 5 more"])
+        self.assertEqual(self.schema_problems(record(many(20))), lines)
+        self.assertEqual(self.schema_problems(record(many(21))), [*lines, "and 1 more"])
+
+    def test_schema_error_cap_is_shared_by_entry_lists_and_never_hides_record_level_lines(self):
+        problems = self.schema_problems(record([finding(severity="urgent")] * 15, screenshots=[5] * 10, lessons=[5] * 3, coverage=[5] * 30))
+        self.assertEqual((len(problems), problems[-1]), (30 + 20 + 1, "and 8 more"))
+        self.assertTrue(all(p.startswith("coverage[") for p in problems[:30]), problems[:30])
+        self.assertTrue(problems[-2].startswith("screenshots[4]"), problems[-2])
+
+    def test_schema_no_cascade(self):
+        for rec, line in (
+                (record([finding(route="later")]), "findings[0].route must be one of fix-now, reject, ticket or null."),
+                (record([finding(source="", verdict=None)]), "findings[0].source must be non-empty text."),
+                (record([finding(source="second-opinion:argon", verdict="maybe")]),
+                 "findings[0].verdict must be one of real, unsure, wrong or null."),
+                (record([], screenshots=[self.shot(review="yes", public=True)]),
+                 "screenshots[0].review must be one of dropped, kept or left out."),
+                (record([], screenshots=[self.shot(source="phone", emulator=True)]),
+                 "screenshots[0].source must be one of device, preview or left out."),
+                (record([finding(prototype={"anchor": "x", "variants": ["f1-v1", "f1-v2"]})]),
+                 "findings[0].prototype.anchor must look like f1."),
+                (record([finding(prototype=5)]), "findings[0].prototype.anchor must look like f1."),
+                (record([], prototype={"path": "p.html", "published": True, "url": "http://x"}),
+                 "prototype.url must be an https link or null.")):
+            with self.subTest(line):
+                self.assertEqual(self.schema_problems(rec), [line])
+
+    def test_schema_no_cascade_still_names_a_dependent_field_of_the_wrong_type(self):
+        self.assertEqual(self.schema_problems(record([], screenshots=[self.shot(review="yes", public="no")])), [
+            "screenshots[0].review must be one of dropped, kept or left out.",
+            "screenshots[0].public must be true or false, and true only on a kept shot."])
+
+    def test_check_record_still_returns_the_first_problem_in_document_order(self):
+        path = os.path.dirname(SCRIPT)
+        code = ("import sys; sys.path.insert(0, %r); import via_run as v; import json; "
+                "print(json.dumps([v.check_record(json.loads(a)) for a in sys.argv[1:]]))" % path)
+        recs = [record([]), record([finding(severity="urgent")], skills=5), []]
+        r = subprocess.run([sys.executable, "-B", "-c", code, *map(json.dumps, recs)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [None, "findings[0].severity must be one of high, low, med.",
+                                                "findings.json must be a JSON object."])
+
     # --- NFX-9: redaction review, token cost, and the shots allowed to leave the run folder ---
 
     def shot(self, name="home-light-phone.png", **extra):
