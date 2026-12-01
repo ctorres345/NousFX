@@ -6,7 +6,8 @@ Usage: via_second_opinion.py --run-dir RUN_DIR --shot FILE [--shot FILE ...] --b
 
 It runs from any folder (NFX-258). RUN_DIR and FILE may be relative: they are looked up from the current folder, then
 from the project root. The project is --project when given, else the git toplevel that holds RUN_DIR at
-.via/runs/<id>, else the current folder, and then stderr says why. A refusal ends with the command to run again.
+.via/runs/<id>, else the current folder, and then stderr says why. A refusal ends with the command to run again (its
+general form when an argument is missing or it would repeat a secret).
 
 Every --shot must be a regular file inside RUN_DIR that findings.json marks `review: "kept"`. Then Argon (Gemini)
 runs on the first route that is open (NFX-164):
@@ -69,21 +70,33 @@ def die(message, rerun=None):
     sys.exit(1)
 
 
+def command_line(*args):
+    """This script's command for the agent's shell, which on Windows is Git Bash, so POSIX quoting fits everywhere."""
+    return shlex.join([sys.executable, "-I", "-B", os.path.realpath(__file__), *args])
+
+
 def say_rerun(command):
-    """The command to run once the problem is fixed, unless it holds something that looks like a secret."""
-    if command and not SECRET_RE.search(command):
-        print("Fix that, then run:\n%s" % command, file=sys.stderr)
+    """The command to run once the problem is fixed; its general form when there is none yet or it holds a secret."""
+    if not command or SECRET_RE.search(command):
+        command = command_line("--run-dir", "RUN_DIR", "--shot", "FILE", "--brief", "TEXT")
+    print("Fix that, then run:\n%s" % command, file=sys.stderr)
+
+
+def clean_env():
+    """The environment without GIT_* variables, so none can point git at another repo than the project's."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 def toplevel(folder):
-    """The git toplevel of `folder` (in a worktree, the worktree's own), or None. GIT_* variables cannot move it."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    """(the git toplevel of `folder`, in a worktree the worktree's own, None), or (None, why git found none)."""
     try:
-        r = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], env=env, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout.rstrip("\r\n") or None if r.returncode == 0 else None
+        r = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], env=clean_env(),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, "git did not run: %s" % type(e).__name__
+    if r.returncode == 0:
+        return os.fsdecode(r.stdout).rstrip("\r\n"), None
+    return None, (os.fsdecode(r.stderr).strip().splitlines() or ["git exit %d" % r.returncode])[0]
 
 
 def locate(path, root):
@@ -93,14 +106,28 @@ def locate(path, root):
     return there if not os.path.lexists(here) and os.path.lexists(there) else here
 
 
+def same_path(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def owner_of(run_dir):
+    """The folder that holds run_dir at .via/runs/<id>, or None when it is not at such a path."""
+    area = os.path.dirname(run_dir)
+    owner = os.path.dirname(os.path.dirname(area))
+    return owner if area == os.path.join(owner, ".via", "runs") else None
+
+
 def find_project(run_dir):
-    """(the project of an existing run folder, None), or (the current folder, why it was used)."""
-    cwd, top = os.getcwd(), toplevel(run_dir)
-    owner = os.path.dirname(os.path.dirname(os.path.dirname(run_dir)))
-    if top and os.path.normcase(os.path.realpath(top)) == os.path.normcase(os.path.realpath(owner)):
-        return top, None
-    why = "is not in a git repo" if top is None else "is not in %s" % os.path.join(top, ".via", "runs")
-    return cwd, "Note: the run folder %s %s, so the current folder %s is used as the project." % (run_dir, why, cwd)
+    """(project, None) for an existing run folder, or (the current folder, why it was used)."""
+    cwd, owner, (top, why) = os.getcwd(), owner_of(run_dir), toplevel(run_dir)
+    if top and owner and same_path(top, owner):
+        return owner, None
+    why = "in %s" % os.path.join(top, ".via", "runs") if top else "in a git repo that git can read (%s)" % why
+    return cwd, "Note: the run folder %s is not %s, so the current folder %s is used as the project." % (
+        run_dir, why, cwd)
 
 
 def parse(argv):
@@ -123,7 +150,7 @@ def parse(argv):
 def helper(rerun, script, *args):
     try:
         return subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, script), *args],
-                              capture_output=True, text=True, timeout=60)
+                              env=clean_env(), capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         die("%s did not answer." % script, rerun)
 
@@ -177,7 +204,7 @@ def run_agy(shots, brief, project):
         r = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "via_agy_call.py"), "text",
                             "--prompt-file", prompt, "--model", AGY_MODEL, "--timeout", str(ARGON_TIMEOUT),
                             "--project", project, *args],
-                           cwd=workdir, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           cwd=workdir, env=clean_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=ARGON_TIMEOUT + 120)  # inner wait is +30 s
     except subprocess.TimeoutExpired:
         return None, "argon through agy did not answer in time", False
@@ -240,17 +267,26 @@ def main():
     if SECRET_RE.search(brief):
         die("the brief looks like a secret.")
 
-    root = os.path.abspath(opts["--project"]) if opts["--project"] else toplevel(os.getcwd()) or os.getcwd()
+    given = os.path.abspath(opts["--project"]) if opts["--project"] else None
+    root = given or toplevel(os.getcwd())[0] or os.getcwd()
     run_dir = locate(run_dir, root)
-    shots = [locate(s, root) for s in shots]
-    again = [sys.executable, "-I", "-B", os.path.abspath(__file__), "--run-dir", run_dir]
-    for flag in ("--project", "--config"):
-        if opts[flag]:
-            again += [flag, os.path.abspath(opts[flag])]
+    project, note = root, None
+    if not given and os.path.isdir(run_dir):
+        project, note = find_project(run_dir)
+    if note:
+        print(note, file=sys.stderr)
+    shots = [locate(s, project) for s in shots]
+    again = ["--run-dir", run_dir]
+    if given or note:
+        owner = owner_of(run_dir)
+        again += ["--project", owner if owner and os.path.isdir(run_dir) else project]
+    if opts["--config"]:
+        again += ["--config", os.path.abspath(opts["--config"])]
     for s in shots:
-        again += ["--shot", s]
-    again += ["--brief", brief]
-    rerun = subprocess.list2cmdline(again) if os.name == "nt" else shlex.join(again)
+        in_run = os.path.join(run_dir, os.path.basename(s))
+        outside = not s.startswith(os.path.join(run_dir, ""))
+        again += ["--shot", in_run if outside and os.path.lexists(in_run) else s]
+    rerun = command_line(*again, "--brief", brief)
 
     if not os.path.isdir(run_dir):
         die("%s is not a folder." % run_dir, rerun)
@@ -261,9 +297,6 @@ def main():
             die("%s is not a regular file." % s, rerun)
     if sum(os.path.getsize(s) for s in shots) > MAX_SHOT_BYTES:
         die("the screenshots are over %d bytes." % MAX_SHOT_BYTES, rerun)
-    project, note = (root, None) if opts["--project"] else find_project(run_dir)
-    if note:
-        print(note, file=sys.stderr)
 
     # Only shots that the run record marks as kept, and that sit inside the run folder, may leave it.
     listed = helper(rerun, "via_run.py", "outbound-shots", run_dir, "--project", project)
@@ -271,9 +304,9 @@ def main():
         refuse(listed, rerun)
     kept = set(json.loads(listed.stdout)["shots"])
     absolute = [os.path.realpath(s) for s in shots]
-    for given, path in zip(shots, absolute):
+    for shot, path in zip(shots, absolute):
         if path not in kept:
-            die("%s is not marked kept in the run record of %s." % (given, run_dir), rerun)
+            die("%s is not marked kept in the run record of %s." % (shot, run_dir), rerun)
 
     def check(dest):
         verdict = helper(rerun, "via_outbound.py", "check", "--dest", dest, "--project", project,
