@@ -1027,6 +1027,34 @@ class Verify(RepoCase):
         repo.remove("run.sh")
         self.assert_difference(repo, "new.py: added", "run.sh: deleted")
 
+    def test_a_deleted_file_with_no_language_is_left_to_the_suite(self):
+        repo = self.fixture(**{"Makefile": "all:\n", ".github/CODEOWNERS": "* @x\n"})
+        repo.remove("Makefile")
+        repo.remove(".github/CODEOWNERS")
+        self.edit(repo, "cli.py", "# Build the parser.\n", "")
+        result = repo.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("; 2 other changed files left to the suite", result.stdout)
+
+    def test_a_deleted_symlink_with_no_language_is_left_to_the_suite(self):
+        repo = self.fixture()
+        os.symlink("run.sh", os.path.join(repo.root, "run"))
+        repo.git("add", "-A")
+        repo.git("commit", "-q", "-m", "link")
+        repo.base = repo.git("rev-parse", "HEAD").strip()
+        repo.remove("run")
+        result = repo.verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("; 1 other changed file left to the suite", result.stdout)
+
+    def test_a_deleted_file_with_a_language_is_not_also_counted(self):
+        repo = self.fixture(**{"bin/run": "#!/bin/bash\necho hi\n"})
+        repo.remove("run.sh")
+        repo.remove("bin/run")
+        found, unchecked = comment_check.differences(repo.root, repo.base)
+        self.assertEqual(found, [("bin/run", None, "deleted"), ("run.sh", None, "deleted")])
+        self.assertEqual(unchecked, 0)
+
     def test_a_python_file_that_no_longer_parses_exits_2(self):
         repo = self.fixture()
         self.edit(repo, "cli.py", "def main():", "def main(:")
