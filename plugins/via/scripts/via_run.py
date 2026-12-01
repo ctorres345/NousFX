@@ -70,6 +70,7 @@ MODES = {"check", "audit"}
 STATUSES = {"new", "open", "fixed", "rejected"}
 # A new finding may take over a known sibling ID (same screen, rule and file) only if it sits this close.
 SAME_SPOT_LINES = 25
+MAX_ENTRY_PROBLEMS = 20
 
 # Same pattern the gemini-review scripts, via_setup.py and claude/hooks/review-gate.py use to stop on a
 # secret. Each script ships alone, so the copies stay: when you add a key pattern, add it to all of them.
@@ -189,6 +190,10 @@ def is_text(value):
     return isinstance(value, str) and value.strip() != ""
 
 
+def one_of(value, allowed):
+    return isinstance(value, str) and value in allowed
+
+
 def is_second_opinion(finding):
     return finding["source"].strip().casefold().startswith(SECOND_OPINION)
 
@@ -220,135 +225,168 @@ VARIANT_RE = re.compile(r"f[1-9][0-9]*-v[1-9][0-9]*")
 
 
 def check_prototype(proto):
-    """The top-level `prototype` link (written by via_prototype.py). Returns a message, or None when valid."""
+    """The top-level `prototype` link (written by via_prototype.py). Returns every problem; empty when valid."""
     if not isinstance(proto, dict):
-        return "prototype must be an object."
+        return ["prototype must be an object."]
+    problems = []
     path = proto.get("path")
     if not (is_text(path) and path.endswith(".html") and posixpath.normpath(path) == path
             and not path.startswith(("/", "..")) and "\\" not in path):
-        return "prototype.path must be a relative .html path inside the run folder."
+        problems.append("prototype.path must be a relative .html path inside the run folder.")
     if not isinstance(proto.get("published"), bool):
-        return "prototype.published must be true or false."
+        problems.append("prototype.published must be true or false.")
     url = proto.get("url")
     if url is not None and not (is_text(url) and url.startswith("https://") and not re.search(r"\s", url)):
-        return "prototype.url must be an https link or null."
-    if proto.get("published") and url is None:
-        return "prototype.published is true but prototype.url is empty."
+        problems.append("prototype.url must be an https link or null.")
+    if proto.get("published") is True and url is None:
+        problems.append("prototype.published is true but prototype.url is empty.")
     if "reason" in proto and not is_text(proto["reason"]):
-        return "prototype.reason must be text."
-    return None
+        problems.append("prototype.reason must be text.")
+    return problems
 
 
 def check_finding_prototype(link):
-    if not (isinstance(link, dict) and isinstance(link.get("anchor"), str) and ANCHOR_RE.fullmatch(link["anchor"])):
-        return "prototype.anchor must look like f1."
-    variants = link.get("variants")
+    """Every problem of a finding's `prototype` link. A bad anchor skips only the prefix check that needs it."""
+    if not isinstance(link, dict):
+        return ["prototype.anchor must look like f1."]
+    anchor, variants, problems = link.get("anchor"), link.get("variants"), []
+    if not (isinstance(anchor, str) and ANCHOR_RE.fullmatch(anchor)):
+        problems.append("prototype.anchor must look like f1.")
+    prefix = "" if problems else anchor + "-"
     if not (isinstance(variants, list) and 2 <= len(variants) <= 3
-            and all(isinstance(v, str) and VARIANT_RE.fullmatch(v) and v.startswith(link["anchor"] + "-") for v in variants)):
-        return "prototype.variants must list 2 or 3 anchors like f1-v1."
-    return None
+            and all(isinstance(v, str) and VARIANT_RE.fullmatch(v) and v.startswith(prefix) for v in variants)):
+        problems.append("prototype.variants must list 2 or 3 anchors like f1-v1.")
+    return problems
 
 
-def check_coverage(coverage):
-    """Each entry says what native capture shot or skipped: platform, screen, entry, captured, and why when not."""
-    if not isinstance(coverage, list):
-        return "coverage must be a list."
-    for i, c in enumerate(coverage):
-        if not (isinstance(c, dict) and all(is_text(c.get(k)) for k in ("platform", "screen", "entry"))
-                and isinstance(c.get("kind"), str) and c["kind"] in COVERAGE_KINDS and isinstance(c.get("captured"), bool)):
-            return ("coverage[%d] needs platform, screen, entry, kind (%s) and a true/false captured."
-                    % (i, ", ".join(sorted(COVERAGE_KINDS))))
-        if "reason" in c and not isinstance(c["reason"], str):
-            return "coverage[%d].reason must be text." % i
-    return None
+def check_coverage(c, where):
+    """One entry says what native capture shot or skipped: platform, screen, entry, captured, and why when not."""
+    problems = []
+    if not (isinstance(c, dict) and all(is_text(c.get(k)) for k in ("platform", "screen", "entry"))
+            and one_of(c.get("kind"), COVERAGE_KINDS) and isinstance(c.get("captured"), bool)):
+        problems.append("%s needs platform, screen, entry, kind (%s) and a true/false captured."
+                        % (where, ", ".join(sorted(COVERAGE_KINDS))))
+    if isinstance(c, dict) and "reason" in c and not isinstance(c["reason"], str):
+        problems.append("%s.reason must be text." % where)
+    return problems
+
+
+def check_finding(f, where):
+    """Every problem of one finding. A check that depends on a field which already failed is skipped."""
+    if not isinstance(f, dict):
+        return ["%s must be an object." % where]
+    problems = []
+    for key in ("screen", "rule", "issue", "fix", "source"):
+        if not is_text(f.get(key)):
+            problems.append("%s.%s must be non-empty text." % (where, key))
+    if not one_of(f.get("severity"), SEVERITIES):
+        problems.append("%s.severity must be one of %s." % (where, ", ".join(sorted(SEVERITIES))))
+    loc = f.get("location")
+    if not (isinstance(loc, dict) and is_text(loc.get("file"))):
+        problems.append("%s.location.file must be non-empty text." % where)
+    line = loc.get("line") if isinstance(loc, dict) else None
+    if not is_count(line):
+        problems.append("%s.location.line must be a whole number." % where)
+    verdict = f.get("verdict")
+    if verdict is not None and not one_of(verdict, VERDICTS):
+        problems.append("%s.verdict must be one of %s or null." % (where, ", ".join(sorted(VERDICTS))))
+    if is_text(f.get("source")) and is_second_opinion(f) and verdict is None:
+        problems.append("%s comes from a second opinion, so it needs a verdict: %s."
+                        % (where, ", ".join(sorted(VERDICTS))))
+    route, reason = f.get("route"), f.get("route_reason")
+    if route is not None and not one_of(route, ROUTES):
+        problems.append("%s.route must be one of %s or null." % (where, ", ".join(sorted(ROUTES))))
+    if reason is not None and not is_text(reason):
+        problems.append("%s.route_reason must be text." % where)
+    if one_of(route, ROUTES) and reason is None:
+        problems.append("%s has a route, so it needs a route_reason." % where)
+    for key in ("group", "ticket"):
+        if f.get(key) is not None and not is_text(f[key]):
+            problems.append("%s.%s must be text." % (where, key))
+    if f.get("prototype") is not None:
+        problems.extend("%s.%s" % (where, p) for p in check_finding_prototype(f["prototype"]))
+    return problems
+
+
+def check_screenshot(s, where):
+    """Every problem of one screenshot. A check that depends on a field which already failed is skipped."""
+    needs = "%s needs path, screen, theme, size and a true/false redacted." % where
+    if not isinstance(s, dict):
+        return [needs]
+    problems = []
+    if not (all(is_text(s.get(k)) for k in ("path", "screen", "theme", "size")) and isinstance(s.get("redacted"), bool)):
+        problems.append(needs)
+    review = s.get("review")
+    review_ok = review is None or one_of(review, REVIEWS)
+    if not review_ok:
+        problems.append("%s.review must be one of %s or left out." % (where, ", ".join(sorted(REVIEWS))))
+    for key, allowed in (("state", SHOT_STATES), ("font_scale", FONT_SCALES), ("direction", DIRECTIONS),
+                         ("source", SOURCES)):
+        if key in s and not one_of(s[key], allowed):
+            problems.append("%s.%s must be one of %s or left out." % (where, key, ", ".join(sorted(allowed))))
+    if "platform" in s and not is_text(s["platform"]):
+        problems.append("%s.platform must be non-empty text or left out." % where)
+    public = s.get("public", False)
+    if not isinstance(public, bool) or (public and review_ok and review != "kept"):
+        problems.append("%s.public must be true or false, and true only on a kept shot." % where)
+    if "emulator" in s:
+        source_ok = "source" not in s or one_of(s["source"], SOURCES)
+        if not isinstance(s["emulator"], bool) or (source_ok and s.get("source") != "device"):
+            problems.append("%s.emulator must be true or false, and only on a source: device shot." % where)
+    return problems
+
+
+def check_lesson(lesson, where):
+    if (isinstance(lesson, dict) and is_text(lesson.get("text")) and is_text(lesson.get("source"))
+            and one_of(lesson.get("scope"), ("project", "general"))):
+        return []
+    return ["%s needs text, source and scope project or general." % where]
+
+
+def record_problems(rec):
+    """Every problem with the record, in check order; empty when it is valid."""
+    if not isinstance(rec, dict):
+        return ["findings.json must be a JSON object."]
+    problems = []
+
+    def check_entries(key, entries, check):
+        if not isinstance(entries, list):
+            problems.append("%s must be a list." % key)
+            return
+        for i, entry in enumerate(entries):
+            problems.extend(check(entry, "%s[%d]" % (key, i)))
+
+    if rec.get("version") != 1:
+        problems.append("version must be 1.")
+    if not one_of(rec.get("mode"), MODES):
+        problems.append("mode must be one of %s." % ", ".join(sorted(MODES)))
+    scope = rec.get("scope")
+    if scope != "all" and not (isinstance(scope, list) and scope and all(is_text(s) for s in scope)):
+        problems.append('scope must be "all" or a list of screen names.')
+    if not (isinstance(rec.get("platforms"), list) and all(is_text(p) for p in rec["platforms"])):
+        problems.append("platforms must be a list of names.")
+    held = rec.get("held", {})
+    if not (isinstance(held, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in held.items())):
+        problems.append("held is written by merge: a map of finding IDs to run names. Remove it and merge again.")
+    check_entries("findings", rec.get("findings"), check_finding)
+    check_entries("screenshots", rec.get("screenshots", []), check_screenshot)
+    check_entries("coverage", rec.get("coverage", []), check_coverage)
+    check_entries("lessons", rec.get("lessons", []), check_lesson)
+    for key in ("skills", "integrations"):
+        if key in rec and not isinstance(rec[key], dict):
+            problems.append("%s must be an object." % key)
+    if rec.get("prototype") is not None:
+        problems.extend(check_prototype(rec["prototype"]))
+    if "token_cost" in rec:
+        problem = check_token_cost(rec["token_cost"])
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 def check_record(rec):
     """Return a message naming the first problem, or None when the record is valid."""
-    if not isinstance(rec, dict):
-        return "findings.json must be a JSON object."
-    if rec.get("version") != 1:
-        return "version must be 1."
-    if rec.get("mode") not in MODES:
-        return "mode must be one of %s." % ", ".join(sorted(MODES))
-    scope = rec.get("scope")
-    if scope != "all" and not (isinstance(scope, list) and scope and all(is_text(s) for s in scope)):
-        return 'scope must be "all" or a list of screen names.'
-    if not (isinstance(rec.get("platforms"), list) and all(is_text(p) for p in rec["platforms"])):
-        return "platforms must be a list of names."
-    held = rec.get("held", {})
-    if not (isinstance(held, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in held.items())):
-        return "held is written by merge: a map of finding IDs to run names. Remove it and merge again."
-    findings = rec.get("findings")
-    if not isinstance(findings, list):
-        return "findings must be a list."
-    for i, f in enumerate(findings):
-        where = "findings[%d]" % i
-        if not isinstance(f, dict):
-            return "%s must be an object." % where
-        for key in ("screen", "rule", "issue", "fix", "source"):
-            if not is_text(f.get(key)):
-                return "%s.%s must be non-empty text." % (where, key)
-        if f.get("severity") not in SEVERITIES:
-            return "%s.severity must be one of %s." % (where, ", ".join(sorted(SEVERITIES)))
-        loc = f.get("location")
-        if not (isinstance(loc, dict) and is_text(loc.get("file"))):
-            return "%s.location.file must be non-empty text." % where
-        line = loc.get("line")
-        if line is not None and not (isinstance(line, int) and not isinstance(line, bool) and line >= 0):
-            return "%s.location.line must be a whole number." % where
-        if f.get("verdict") not in VERDICTS | {None}:
-            return "%s.verdict must be one of %s or null." % (where, ", ".join(sorted(VERDICTS)))
-        if is_second_opinion(f) and f.get("verdict") is None:
-            return "%s comes from a second opinion, so it needs a verdict: %s." % (where, ", ".join(sorted(VERDICTS)))
-        if f.get("route") not in ROUTES | {None}:
-            return "%s.route must be one of %s or null." % (where, ", ".join(sorted(ROUTES)))
-        if f.get("route_reason") is not None and not is_text(f["route_reason"]):
-            return "%s.route_reason must be text." % where
-        if f.get("route") is not None and f.get("route_reason") is None:
-            return "%s has a route, so it needs a route_reason." % where
-        if f.get("group") is not None and not is_text(f["group"]):
-            return "%s.group must be text." % where
-        if f.get("ticket") is not None and not is_text(f["ticket"]):
-            return "%s.ticket must be text." % where
-        if f.get("prototype") is not None:
-            problem = check_finding_prototype(f["prototype"])
-            if problem:
-                return "%s.%s" % (where, problem)
-    for i, s in enumerate(rec.get("screenshots", [])):
-        if not (isinstance(s, dict) and all(is_text(s.get(k)) for k in ("path", "screen", "theme", "size"))
-                and isinstance(s.get("redacted"), bool)):
-            return "screenshots[%d] needs path, screen, theme, size and a true/false redacted." % i
-        if s.get("review") not in REVIEWS | {None}:
-            return "screenshots[%d].review must be one of %s or left out." % (i, ", ".join(sorted(REVIEWS)))
-        for key, allowed in (("state", SHOT_STATES), ("font_scale", FONT_SCALES), ("direction", DIRECTIONS),
-                             ("source", SOURCES)):
-            if key in s and not (isinstance(s[key], str) and s[key] in allowed):
-                return "screenshots[%d].%s must be one of %s or left out." % (i, key, ", ".join(sorted(allowed)))
-        if "platform" in s and not is_text(s["platform"]):
-            return "screenshots[%d].platform must be non-empty text or left out." % i
-        if "public" in s and not (isinstance(s["public"], bool) and (s["public"] is False or s.get("review") == "kept")):
-            return "screenshots[%d].public must be true or false, and true only on a kept shot." % i
-        if "emulator" in s and not (isinstance(s["emulator"], bool) and s.get("source") == "device"):
-            return "screenshots[%d].emulator must be true or false, and only on a source: device shot." % i
-    if "coverage" in rec:
-        problem = check_coverage(rec["coverage"])
-        if problem:
-            return problem
-    for i, l in enumerate(rec.get("lessons", [])):
-        if not (isinstance(l, dict) and is_text(l.get("text")) and is_text(l.get("source"))
-                and l.get("scope") in ("project", "general")):
-            return "lessons[%d] needs text, source and scope project or general." % i
-    for key in ("skills", "integrations"):
-        if key in rec and not isinstance(rec[key], dict):
-            return "%s must be an object." % key
-    if rec.get("prototype") is not None:
-        problem = check_prototype(rec["prototype"])
-        if problem:
-            return problem
-    if "token_cost" in rec:
-        return check_token_cost(rec["token_cost"])
-    return None
+    return next(iter(record_problems(rec)), None)
 
 
 def slug(screen):
@@ -581,6 +619,19 @@ def resolve_run(project, run_arg, record_name="findings.json"):
     return run_dir, record
 
 
+def refusal(problems):
+    """The message for one or more problems. Record-level lines first, coverage entries included, then a capped list of
+    finding, screenshot and lesson lines."""
+    if len(problems) == 1:
+        return "%s Nothing was changed." % problems[0]
+    prefixes = ("findings[", "screenshots[", "lessons[")
+    entry = [p for p in problems if p.startswith(prefixes)]
+    lines = [p for p in problems if not p.startswith(prefixes)] + entry[:MAX_ENTRY_PROBLEMS]
+    if len(entry) > MAX_ENTRY_PROBLEMS:
+        lines.append("and %d more" % (len(entry) - MAX_ENTRY_PROBLEMS))
+    return "\n".join(["findings.json has %d problems:" % len(problems), *lines, "Nothing was changed."])
+
+
 def load_record(path):
     text = read_text(path)
     if has_secret(text):
@@ -595,9 +646,9 @@ def load_record(path):
         json.dumps(rec, ensure_ascii=False).encode("utf-8")
     except UnicodeEncodeError:  # a lone surrogate such as "\ud800" parses but cannot be written back
         die("findings.json holds text that is not valid Unicode. Nothing was changed.")
-    problem = check_record(rec)
-    if problem:
-        die("%s Nothing was changed." % problem)
+    problems = record_problems(rec)
+    if problems:
+        die(refusal(problems))
     return rec
 
 
