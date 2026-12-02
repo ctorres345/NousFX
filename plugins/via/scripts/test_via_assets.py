@@ -250,6 +250,59 @@ class AssetsTest(unittest.TestCase):
             ("upscale", "design/src/home_hero_wide.png"),
             ("wrong-size", "lib/img/2.0x/home_hero_wide.png")])
 
+    def staged_hero(self, staging):
+        head = SPEC_HEAD + ('staging = %s\n' % json.dumps(staging) if staging is not None else "")
+        self.spec(asset("home_hero_wide", "image", "design/src/home_hero_wide.png", ["web", "flutter"], "100x50"),
+                  asset("home_hero_tall", "image", "design/src/home_hero_tall.png", ["web"], "100x200"), head=head)
+        self.write("design/src/home_hero_wide.png", png(300, 150))
+        self.write("design/src/home_hero_tall.png", png(100, 200))  # web @2x needs 200x400: upscaled
+        self.write("public/images/home_hero_wide.webp", png(7, 7))  # wrong size (the header is read, not the name)
+        return self.rules(self.ok("audit"))
+
+    def test_a_staging_path_skips_missing_wrong_size_and_upscale(self):
+        self.assertEqual(self.staged_hero(["web"]), [
+            ("missing", "assets/images/2.0x/home_hero_wide.png"),  # flutter ships: still checked
+            ("missing", "assets/images/3.0x/home_hero_wide.png"),
+            ("missing", "assets/images/home_hero_wide.png")])
+
+    def test_without_the_staging_marker_the_staging_findings_stay(self):
+        self.assertEqual(self.staged_hero(None), [
+            ("missing", "assets/images/2.0x/home_hero_wide.png"),
+            ("missing", "assets/images/3.0x/home_hero_wide.png"),
+            ("missing", "assets/images/home_hero_wide.png"),
+            ("missing", "public/images/home_hero_tall.webp"),
+            ("missing", "public/images/home_hero_tall@2x.webp"),
+            ("missing", "public/images/home_hero_wide@2x.webp"),
+            ("upscale", "design/src/home_hero_tall.png"),
+            ("wrong-size", "public/images/home_hero_wide.webp")])
+        self.assertEqual(self.staged_hero([]), self.staged_hero(None))
+
+    def test_a_bad_staging_value_stops(self):
+        for value in ('["ios"]', '"web"', '[1]'):
+            self.spec(asset("home_hero_wide", "image", "design/src/home_hero_wide.png", ["web"], "100x50"),
+                      head=SPEC_HEAD + "staging = %s\n" % value)
+            r = self.run_cli("audit")
+            self.assertEqual(r.returncode, 1, value)
+            self.assertIn("staging", r.stderr)
+
+    def pixel_row(self, platforms, extra):
+        self.spec(asset("puzzle_garden_tulip", "image", "design/src/puzzle_garden_tulip.png", platforms, "128x128")
+                  + extra)
+        self.write("design/src/puzzle_garden_tulip.png", png(128, 128))
+        return {r for r, _ in self.rules(self.ok("audit"))}
+
+    def test_a_pixel_art_row_is_not_upscaled_to_exact_multiples(self):
+        self.assertNotIn("upscale", self.pixel_row(["web", "flutter"], "grid = 16\nscale = 8\n"))  # 2x, 3x
+
+    def test_a_pixel_art_row_is_upscaled_to_an_inexact_multiple(self):
+        self.assertIn("upscale", self.pixel_row(["android"], "grid = 16\nscale = 8\n"))  # hdpi is 1.5x
+
+    def test_without_grid_and_scale_the_upscale_stays(self):
+        self.assertIn("upscale", self.pixel_row(["web"], ""))
+        self.assertIn("upscale", self.pixel_row(["web"], "grid = 16\nscale = 7\n"))  # source is not grid x scale
+        self.assertIn("upscale", self.pixel_row(["web"], "grid = 16\nscale = 8.0\n"))  # scale must be an integer
+        self.assertIn("upscale", self.pixel_row(["web"], "grid = 16\nscale = true\n"))
+
     @unittest.skipUnless(PILLOW, NO_PILLOW)
     def test_audit_reads_jpeg_and_webp_sources(self):
         for fmt, name in (("JPEG", "home_hero_jpg"), ("WEBP", "home_hero_webp")):

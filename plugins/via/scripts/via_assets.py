@@ -14,6 +14,9 @@ The spec is design/assets.toml in the project:
 
     palette = ["#1A73E8", "#FFFFFF"]       # the colors SVGs may use (none and currentColor are always allowed)
     ignore = ["ic_launcher*"]              # file names in the platform folders that are not Via's (optional)
+    staging = ["web"]                      # optional: platforms whose [paths] folder is a git-ignored preview
+                                           # staging folder another tool builds from, not what the app ships;
+                                           # audit skips missing, wrong-size and upscale for their targets
 
     [paths]                                # platform folders, relative to the project (these are the defaults)
     android = "app/src/main/res"
@@ -36,6 +39,9 @@ The spec is design/assets.toml in the project:
     layout = "8% margins, 6 px lines"      # optional, needs set; give it once per set (or the same on each row)
     maker = "gemini"                       # optional, image rows: the suggested source, local or gemini
                                            # (local needs [makers] local); Cesar still chooses before a batch
+    grid = 16                              # optional, pixel art: cells across, and px a cell; with both whole
+    scale = 8                              # numbers and a grid x scale source, a target that is an exact
+                                           # multiple of the source is not an upscale (nearest-neighbor)
 
 Targets. image: Android drawable-mdpi..xxxhdpi PNG (1, 1.5, 2, 3, 4x); Flutter <name>.png, 2.0x/, 3.0x/; web
 <name>.webp and <name>@2x.webp. svg: Android drawable/<name>.xml (VectorDrawable); Flutter and web <name>.svg (a copy).
@@ -229,6 +235,10 @@ def load_spec(project):
         if os.path.isabs(value) or not inside(os.path.join(project, value), project):
             raise SpecError("%s: [paths] %s must be a folder inside the project." % (SPEC, key))
         paths[key] = os.path.normpath(value)
+    staging = data.get("staging", [])
+    if not (isinstance(staging, list) and all(isinstance(p, str) and p in PLATFORMS for p in staging)):
+        raise SpecError("%s: staging must list platforms (%s) whose folder is only a preview." % (SPEC,
+                                                                                               ", ".join(PLATFORMS)))
     makers = data.get("makers", {})
     if not isinstance(makers, dict):
         raise SpecError("%s: [makers] must be a table." % SPEC)
@@ -286,7 +296,7 @@ def load_spec(project):
     for a in assets:  # every row in a set gets the set's layout
         if "set" in a and a["set"] in layouts:
             a["layout"] = layouts[a["set"]]
-    return {"palette": palette, "ignore": ignore, "paths": paths, "makers": {"local": makers.get("local")},
+    return {"palette": palette, "ignore": ignore, "paths": paths, "staging": set(staging), "makers": {"local": makers.get("local")},
             "assets": assets}
 
 
@@ -728,6 +738,7 @@ def audit(spec, project):
         src = os.path.join(project, a["source"])
         tlist = targets(spec, a, project)
         expected.update(os.path.realpath(t[1]) for t in tlist)
+        checked = [t for t in tlist if t[0] not in spec["staging"]]
         if not os.path.isfile(src):
             out.append(finding("missing-source", src_rel, "The source for %s is missing." % a["name"],
                                "Add the source file, or fix source in %s." % SPEC))
@@ -744,15 +755,17 @@ def audit(spec, project):
                                    % a["name"], "Export the source as PNG."))
             else:
                 big = max((t[3] for t in tlist), key=lambda s: s[0] * s[1])
-                if big[0] > have[0] or big[1] > have[1]:
+                up = [t[3] for t in checked if upscaled(a, have, t[3])]
+                if up:
+                    worst = max(up, key=lambda s: s[0] * s[1])
                     out.append(finding("upscale", src_rel, "The source is %dx%d but the largest target is %dx%d, so "
-                                       "it would be upscaled." % (have + big),
-                                       "Supply a source at least %dx%d, or lower size." % big))
+                                       "it would be upscaled." % (have + worst),
+                                       "Supply a source at least %dx%d, or lower size." % worst))
                 if aspect_off(have, big):
                     out.append(finding("aspect", src_rel, "The source is %dx%d but size is %s, so convert "
                                        "crops the edges." % (have[0], have[1], a["size"]),
                                        "Supply a source with the same aspect ratio, or change size."))
-        for plat, path, kind, want in tlist:
+        for plat, path, kind, want in checked:
             file = rel(project, path)
             if not os.path.isfile(path):
                 out.append(finding("missing", file, "%s for %s is missing." % (plat.capitalize(), a["name"]),
@@ -793,6 +806,17 @@ def write_atomic(path, data):
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def upscaled(asset, have, want):
+    """True when a want-sized target needs more pixels than the have-sized source. A pixel-art row (whole-number
+    grid and scale, source exactly grid x scale square) scales by whole multiples without loss, so those pass."""
+    if want[0] <= have[0] and want[1] <= have[1]:
+        return False
+    grid, scale = asset.get("grid"), asset.get("scale")
+    pixel = all(type(v) is int and v > 0 for v in (grid, scale)) and have == (grid * scale, grid * scale)
+    whole = want[0] % have[0] == 0 and want[1] % have[1] == 0 and want[0] // have[0] == want[1] // have[1]
+    return not (pixel and whole)
 
 
 def aspect_off(have, want, tolerance=0.02):
