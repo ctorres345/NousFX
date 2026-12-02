@@ -48,7 +48,7 @@ If the project has `design/assets.toml`, run the assets audit (stdlib only, writ
 ```
 python3 -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/via_assets.py" audit --project "<project root>"
 ```
-It prints `findings` (screen `assets`, source `via-assets`): missing, extra and wrong-size assets, upscaling, cropping, names, and the SVG rules. Hand-written drawables in the same folders show as `extra`; list them under `ignore` in `design/assets.toml`. Add them to the record as they are and add `assets` to `scope`. Exit 1 means the spec file is wrong or Python is older than 3.11: say so in the report and go on.
+It prints `findings` (screen `assets`, source `via-assets`): missing, extra and wrong-size assets, upscaling, cropping, names, and the SVG rules. Hand-written drawables in the same folders show as `extra`; list them under `ignore` in `design/assets.toml`. A platform folder that is only a git-ignored preview staging folder another tool builds from goes under `staging`, so its targets are not reported missing, wrong-size or upscaled; shipped folders stay checked. Add them to the record as they are and add `assets` to `scope`. Exit 1 means the spec file is wrong or Python is older than 3.11: say so in the report and go on.
 
 ## 7. Write and merge the record
 Complete `findings.json`: `mode` `check`, `scope` the screens in scope, `platforms`, the spec findings from step 5 and the rest. Never write `id`, `status`, `held` or `merged_at`. Then:
