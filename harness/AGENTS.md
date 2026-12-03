@@ -16,9 +16,10 @@
 - Deploys and installs that go live for others are the user's to trigger: give the steps, wait for "deploy it".
 
 ## Durable files (NousFX `docs/worktrees.md`)
-- Worktrees get recycled: release artifacts and logs go outside the repo, e.g. `~/Releases/<project>/<version>-code<n>/`.
+- Worktrees get recycled: artifacts and logs go to `~/Releases/<project>/`.
 - Secrets: `~/.config/nousfx/secrets/<project>/`; check existence, never open or print.
 - From a worktree, the main checkout is read-only: no edits, git writes or builds there.
+- Emulators: `emulator-slot` skill, never `avdmanager create`.
 
 ## Keep working until done
 - A turn that ends in text ends the work: run a named next step in the same turn. Stop only for a user-only question, a needed approval, or a finished task.
