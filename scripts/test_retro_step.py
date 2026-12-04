@@ -109,10 +109,31 @@ class ReferenceExtras(unittest.TestCase):
                 self.assertIn(phrase, REF)
 
     def test_filing_rule(self):
-        for phrase in ("Cesar's yes", "at most 3", "`needs-triage`", "`agent-filed`", "never `ready-for-agent`",
+        for phrase in ("Cesar's yes", "at most 2", "`needs-triage`", "`agent-filed`", "never `ready-for-agent`",
                        "Search Jira", "comment there instead", "docs/agents/ticket-template.md"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, REF)
+
+    def test_worth_fixing_gate_and_solo_log_only(self):
+        # NFX-340: default to 0 recommendations, gate wave pitches on real cost, solo retros log-only unless severe.
+        gate = REF[REF.index("## Recommending"):REF.index("## Filing")]
+        for phrase in (
+            "Default to zero",
+            "0 recommendations",
+            "Never present an option menu",
+            "Solo-ticket retros are log-only",
+            "severe failure",
+            "broken main",
+            "gate bypass",
+            "data loss",
+            "silent wrong proof",
+            "Real cost",
+            "Fix cheaper than the pain",
+            "Durable fix (levels 1–4)",
+            "one-line cost justification",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, gate)
 
     def test_nothing_is_edited_automatically(self):
         self.assertIn("Never edit rules or skills from a retro", REF)
