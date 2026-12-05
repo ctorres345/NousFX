@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         write(os.path.join(self.state, "local.toml"), '[branch]\nprefix = "ana"\n')  # no git user.name lookup
         for rel in ("AGENTS.md", os.path.join("overlays", "agy.overlay.md"), os.path.join("agy", "agy_gate.py")):
             write(os.path.join(self.repo, "harness", rel), read(os.path.join(ROOT, "harness", rel)))
-        for name in (*agy.GATE_FILES, *agy.MARK_FILES, agy.DRIFT_FILE):
+        for name in (*agy.GATE_FILES, *agy.MARK_FILES, agy.DRIFT_FILE, agy.GUARD_FILE):
             write(os.path.join(self.repo, "claude", "hooks", name), read(os.path.join(ROOT, "claude", "hooks", name)))
 
     def src(self, *rel):
@@ -49,7 +49,7 @@ class Rules(Base):
         self.assertEqual(sorted(out), sorted(os.path.join(base, *rel) for rel in (
             ("plugin.json",), ("rules", "AGENTS.md"), ("hooks.json",), ("hooks", "agy_gate.py"),
             ("hooks", "review-gate.py"), ("hooks", "pr_create_parser.py"), ("hooks", "git_refs.py"),
-            ("hooks", "nousfx-drift.py"))))
+            ("hooks", "nousfx-drift.py"), ("hooks", "device_guard.py"))))
         self.assertIn('"name": "nousfx"', out[os.path.join(base, "plugin.json")])
         self.assertTrue(out[os.path.join(base, "plugin.json")].endswith("\n"))
 
@@ -127,6 +127,15 @@ class Hooks(Base):
         self.assertEqual(hashes, [agy.sha256(plan[os.path.join(base, "hooks", n)])
                                   for n in ("agy_gate.py", "review-gate.py", "pr_create_parser.py")])
         self.assertEqual(hook["timeout"], 60)
+
+    def test_hooks_json_registers_the_device_guard(self):
+        base = agy.plugin_dir(self.home)
+        out = self.plan(agy_version=lambda: (1, 5, 0))
+        guard = os.path.join(base, "hooks", agy.GUARD_FILE)
+        self.assertEqual(out[guard], read(os.path.join(self.repo, "claude", "hooks", agy.GUARD_FILE)))
+        (entry,) = json.loads(out[os.path.join(base, "hooks.json")])["nousfx-device-guard"]["PreToolUse"]
+        self.assertEqual(entry["matcher"], "run_command")
+        self.assertEqual(entry["hooks"][0]["command"], f'python3 -I -B "{guard}" --format agy')
 
     def test_command_uses_the_given_interpreter_and_path(self):
         out = self.plan(python="python", native=lambda p: p.replace(os.sep, "/") + ".x")

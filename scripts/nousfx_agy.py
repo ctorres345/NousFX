@@ -3,7 +3,7 @@
 Sync owns one folder, <home>/.gemini/config/plugins/nousfx/:
   plugin.json       the plugin manifest
   rules/AGENTS.md   generated header + neutral rules + agy overlay + local.md + local.agy.md
-  hooks.json        the review gate (PreToolUse) and the SessionStart drift hook (nousfx-drift.py)
+  hooks.json        the review gate and the device guard (PreToolUse) and the SessionStart drift hook (nousfx-drift.py)
   hooks/            agy_gate.py (harness/agy), the gate/parser/drift copies (claude/hooks)
 (skills/<name> links come from nousfx_skills.plan). Nothing else under .gemini is touched.
 """
@@ -26,6 +26,9 @@ MARK_FILES = ("git_refs.py",)  # also copied, not hashed: only --mark and run-ch
 DRIFT_FILE = "nousfx-drift.py"  # copied from claude/hooks for the SessionStart hook (NFX-317)
 DRIFT_TIMEOUT = 5  # seconds; the hook keeps its own 2 s budget and skips quietly past it
 MIN_SESSION_START_VERSION = (1, 5, 18)  # NFX-313 proved SessionStart on 1.5.18+; 1.5.0 lacked it
+GUARD_FILE = "device_guard.py"  # copied from claude/hooks: no new devices without Cesar's OK (NFX-341)
+GUARD_TIMEOUT = 5
+GUARD_MATCHER = "run_command"
 ADAPTER = "agy_gate.py"  # copied from harness/agy
 GATE_BUDGET = 55  # seconds the gate may take; it blocks when they run out (NFX-102)
 GATE_TIMEOUT = GATE_BUDGET + 5  # the hook's own limit: a hook that times out lets the call through
@@ -205,13 +208,16 @@ def sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def hooks_text(adapter_path, python, hashes, drift=None):
+def hooks_text(adapter_path, python, hashes, drift=None, guard_path=None):
     """hooks.json: run the adapter before every shell command (and optionally the SessionStart drift hook).
     -I keeps PYTHONPATH from shadowing the stdlib. hashes (adapter, gate, parser) go into the command:
     the adapter denies when a file no longer matches."""
     hook = {"type": "command", "timeout": GATE_TIMEOUT,
             "command": f'{python} -I -B "{adapter_path}" --budget {GATE_BUDGET} --expect {",".join(hashes)}'}
     cfg = {"nousfx-review-gate": {"PreToolUse": [{"matcher": MATCHER, "hooks": [hook]}]}}
+    if guard_path:
+        guard = {"type": "command", "timeout": GUARD_TIMEOUT, "command": f'{python} -I -B "{guard_path}" --format agy'}
+        cfg["nousfx-device-guard"] = {"PreToolUse": [{"matcher": GUARD_MATCHER, "hooks": [guard]}]}
     if drift:
         drift_path, repo, tools = drift
         cfg["nousfx-drift"] = {
@@ -234,7 +240,7 @@ def plan_agy(repo, home, state, SyncError, python="python3", native=lambda p: p,
               os.path.join(base, "rules", "AGENTS.md"): build_rules(
                   repo, state, SyncError, native(repo), home, prefix, session_start=session_start)}
     sources = [(os.path.join(repo, "harness", "agy", ADAPTER), ADAPTER)]
-    extra = (*GATE_FILES, *MARK_FILES, DRIFT_FILE) if session_start else (*GATE_FILES, *MARK_FILES)
+    extra = (*GATE_FILES, *MARK_FILES, GUARD_FILE) + ((DRIFT_FILE,) if session_start else ())
     sources += [(os.path.join(repo, "claude", "hooks", name), name) for name in extra]
     texts = {}
     for src, name in sources:
@@ -245,7 +251,8 @@ def plan_agy(repo, home, state, SyncError, python="python3", native=lambda p: p,
     hashes = [sha256(texts[name]) for name in (ADAPTER, *GATE_FILES)]
     drift = (native(os.path.join(base, "hooks", DRIFT_FILE)), native(repo), tools) if session_start else None
     wanted[os.path.join(base, "hooks.json")] = hooks_text(
-        native(os.path.join(base, "hooks", ADAPTER)), python, hashes, drift=drift)
+        native(os.path.join(base, "hooks", ADAPTER)), python, hashes, drift=drift,
+        guard_path=native(os.path.join(base, "hooks", GUARD_FILE)))
     return wanted
 
 

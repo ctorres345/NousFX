@@ -87,9 +87,12 @@ class FirstRun(Base):
             self.assertTrue(os.path.exists(os.path.join(self.home, ".claude", "hooks", name)), name)
         cfg = json.loads(read(self.settings))
         entries = cfg["hooks"]["PreToolUse"]
-        self.assertEqual(len(entries), 2)  # the gate, then the testfail-running warning (NFX-271)
+        self.assertEqual(len(entries), 3)  # the gate, the testfail-running warning (NFX-271), the device guard (NFX-341)
         self.assertIn("review-gate.py", entries[0]["hooks"][0]["command"])
         self.assertIn("testfail-running.py", entries[1]["hooks"][0]["command"])
+        self.assertIn("device_guard.py", entries[2]["hooks"][0]["command"])
+        self.assertEqual(entries[2]["matcher"], "Bash|PowerShell")
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".claude", "hooks", "device_guard.py")))
 
     def test_second_run_changes_nothing(self):
         self.sync()
