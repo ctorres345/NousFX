@@ -13,9 +13,9 @@ harness/overlays/agy.overlay.md    agy only: no Skill tool, review before PR by 
         |
         v   python3 -B scripts/nousfx_sync.py [--tools claude,agy]
 ~/.claude/CLAUDE.md                generated, header holds a hash of the sources and names them by path
-~/.claude/settings.json            review gate, drift warning, NousBoard unread hook, deny list and auto-mode allow rules (other settings kept)
-~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py and testfail-running.py
-~/.gemini/config/plugins/nousfx/   (agy) hooks.json, and hooks/ with agy_gate.py and its own copy of the gate
+~/.claude/settings.json            review gate, device guard, drift warning, NousBoard unread hook, deny list and auto-mode allow rules (other settings kept)
+~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py, testfail-running.py and device_guard.py
+~/.gemini/config/plugins/nousfx/   (agy) hooks.json, and hooks/ with agy_gate.py, its own copy of the gate and device_guard.py
 ```
 
 ## Switches
@@ -56,6 +56,8 @@ To turn it off, remove the `SessionStart` entry that names `nousfx-drift.py` fro
 While `testfail.py run` tests a work tree, it keeps a `claude-testfail-running` marker in that tree's git dir, and sync's `PreToolUse` hook `~/.claude/hooks/testfail-running.py` (matcher `Edit|Write|NotebookEdit`) warns before an edit that would void the run. It only warns, reads one small file, and says nothing past 2 seconds or on any error. To turn it off, remove the `PreToolUse` entry that names `testfail-running.py`; the next sync puts it back.
 
 agy has no session-start hook (only `PreToolUse` is proven), so its rules carry a line that asks the model to run `--check --summary --tools agy` at the start of a session and report drift. Sync fills the clone's path into that line.
+
+Sync also registers `device_guard.py` as a `PreToolUse` hook (Claude: `Bash|PowerShell`; agy: `run_command`). Before `avdmanager create`, `simctl create` or `simctl clone` it makes Claude Code ask me, and denies under `bypassPermissions`, `VIA_UNATTENDED` or agy. Any other command, and any error of its own, passes. The `emulator-slot` and `simulator-slot` skills are the way to get a device. To turn it off, remove the entry that names `device_guard.py`; the next sync puts it back.
 
 ## Rules budget
 
@@ -293,8 +295,8 @@ harness/AGENTS.md + agy.overlay.md + local.md + local.agy.md
 ~/.gemini/config/plugins/nousfx/rules/AGENTS.md     generated, same header style as CLAUDE.md
 ~/.gemini/config/plugins/nousfx/skills/<name>       link to ~/.agents/skills/<name>
 ~/.gemini/config/plugins/nousfx/mcp_config.json     from the MCP list (below)
-~/.gemini/config/plugins/nousfx/hooks.json          the review gate on run_command
-~/.gemini/config/plugins/nousfx/hooks/              agy_gate.py, review-gate.py, pr_create_parser.py (copies), git_refs.py (copy, not in the hashes: only `--mark` loads it)
+~/.gemini/config/plugins/nousfx/hooks.json          the review gate and the device guard on run_command
+~/.gemini/config/plugins/nousfx/hooks/              agy_gate.py, review-gate.py, pr_create_parser.py, device_guard.py (copies), git_refs.py (copy, not in the hashes: only `--mark` loads it)
 ```
 
 - My own `~/.gemini/config/rules/AGENTS.md` and the global `mcp_config.json` are never read or written. To turn the plugin off I run `agy plugin disable nousfx`.

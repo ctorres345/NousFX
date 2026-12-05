@@ -7,7 +7,7 @@ Script: `python3 ~/.agents/skills/emulator-slot/scripts/emulator_slot.py <comman
 
 ## Never make an AVD
 
-Do not run `avdmanager create` and do not copy an AVD. Every agent uses the one base AVD, `agent-base` (android-34, Pixel 9, no apps), through a slot. If a ticket truly needs another API level or screen size, ask Cesar first; once he agrees, name the AVD after the ticket key and delete it when the ticket ends (`after-merge` lists it).
+Do not run `avdmanager create` and do not copy an AVD (a hook asks Cesar before the create, and denies it when nobody can answer). For iOS, use the `simulator-slot` skill. Every agent uses the one base AVD, `agent-base` (android-34, Pixel 9, no apps), through a slot. If a ticket truly needs another API level or screen size, ask Cesar first; once he agrees, name the AVD after the ticket key and delete it when the ticket ends (`after-merge` lists it).
 
 ## Use
 

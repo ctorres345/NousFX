@@ -13,12 +13,13 @@ Writes under <home>/.claude (tool "claude", the default):
                              nousfx_prefix.py); other settings kept
   hooks/review-gate.py       the gate hook and its parser, copied from the repo
   hooks/pr_create_parser.py
+  hooks/device_guard.py      PreToolUse: no new emulator or simulator without my OK (NFX-341)
   hooks/git_refs.py          the default-branch rule --mark shares with tier.py (NFX-108)
   agents/*.md                from harness/agents (roles) and harness/models.toml (role -> model)
 NousBoard (nousfx_board.py): from the clone at <home>/Projects/NousBoard or [nousboard] path in local.toml,
   the board skill link, <home>/.local/bin/board and the SessionStart/Stop unread hook; no clone: one note.
 Writes under <home>/.gemini/config/plugins/nousfx (tool "agy", only when named):
-  plugin.json, rules/AGENTS.md, hooks.json and hooks/ (the review gate), skills/<name> links, mcp_config.json
+  plugin.json, rules/AGENTS.md, hooks.json and hooks/ (the review gate and the device guard), skills/<name> links, mcp_config.json
 MCP servers (harness/mcp.toml, <state-home>/mcp.toml) go to <home>/.claude.json (only the entries
 sync added) and the agy plugin. --project DIR sets up one repo instead (nousfx_project.py, docs/sync.md
 "Project mode"): stubs, the pre-push hook, a skills link and its MCP files from DIR/.nousfx/mcp.toml.
@@ -69,7 +70,9 @@ HOOK_FILES = nousfx_agy.GATE_FILES  # the gate and its parser: the same pair goe
 DRIFT_HOOK = nousfx_agy.DRIFT_FILE  # copied to Claude and agy (SessionStart, NFX-317)
 TESTFAIL_HOOK = "testfail-running.py"  # Claude only: agy's matcher is run_command, so it has no Edit/Write event (NFX-271)
 TESTFAIL_MATCHER = "Edit|Write|NotebookEdit"
-CLAUDE_HOOK_FILES = HOOK_FILES + nousfx_agy.MARK_FILES + (DRIFT_HOOK, TESTFAIL_HOOK)  # git_refs.py: --mark needs it (NFX-108)
+GUARD_HOOK = nousfx_agy.GUARD_FILE  # copied to Claude and agy; asks or denies before a device is created (NFX-341)
+GUARD_MATCHER = "Bash|PowerShell"
+CLAUDE_HOOK_FILES = HOOK_FILES + nousfx_agy.MARK_FILES + (DRIFT_HOOK, TESTFAIL_HOOK, GUARD_HOOK)  # git_refs.py: --mark needs it (NFX-108)
 DRIFT_TIMEOUT = nousfx_agy.DRIFT_TIMEOUT  # seconds; the hook keeps its own 2 s budget and skips quietly past it
 TESTFAIL_TIMEOUT = DRIFT_TIMEOUT
 MATCHER = "Bash|PowerShell|mcp__.*create_pull_request"
@@ -246,7 +249,7 @@ def merge_board(hooks, command, win):
             del hooks[event]
 
 
-def merge_settings(current, gate_path, win, drift=None, deny=None, where="settings.json", *, prefix, testfail=None,
+def merge_settings(current, gate_path, win, drift=None, deny=None, where="settings.json", *, prefix, testfail=None, guard=None,
                    board=None):
     """Register the review gate, the testfail-running Edit/Write warning when `testfail` is its path, and, when
     `drift` is (script, repo, tools), the session-start drift warning. `board` is NousBoard's hook command,
@@ -265,6 +268,9 @@ def merge_settings(current, gate_path, win, drift=None, deny=None, where="settin
         warn_edit = owned_hook(f'{py} -I -B "{testfail}"', TESTFAIL_TIMEOUT, win)
         replace_owned(hooks.setdefault("PreToolUse", []), TESTFAIL_HOOK,
                       {"matcher": TESTFAIL_MATCHER, "hooks": [warn_edit]})
+    if guard:
+        ask = owned_hook(f'{py} -I -B "{guard}"', nousfx_agy.GUARD_TIMEOUT, win)
+        replace_owned(hooks.setdefault("PreToolUse", []), GUARD_HOOK, {"matcher": GUARD_MATCHER, "hooks": [ask]})
     if drift:
         script, repo, tools = drift
         warn = owned_hook(f'{py} -I -B "{script}" --repo "{repo}" --tools {",".join(tools)}', DRIFT_TIMEOUT, win)
@@ -290,6 +296,7 @@ def claude_files(repo, home, state, platform, tools, prefix, board=None, board_h
     gate_cmd = native(os.path.join(claude, "hooks", "review-gate.py"))
     drift_cmd = native(os.path.join(claude, "hooks", DRIFT_HOOK))
     testfail_cmd = native(os.path.join(claude, "hooks", TESTFAIL_HOOK))
+    guard_cmd = native(os.path.join(claude, "hooks", GUARD_HOOK))
     wanted = {os.path.join(claude, "CLAUDE.md"): build_rules(repo, state, home, prefix)}
     wanted.update(nousfx_agents.plan_agents(repo, claude, SyncError))
     for name in CLAUDE_HOOK_FILES:
@@ -303,7 +310,7 @@ def claude_files(repo, home, state, platform, tools, prefix, board=None, board_h
     try:
         wanted[settings] = merge_settings(read_or_none(settings), gate_cmd, win,
                                           (drift_cmd, native(repo), sorted(tools, key=TOOLS.index)), deny, settings,
-                                          prefix=prefix, testfail=testfail_cmd, board=board_cmd)
+                                          prefix=prefix, testfail=testfail_cmd, guard=guard_cmd, board=board_cmd)
     except ValueError as e:
         raise SyncError(f"{settings} is not valid JSON ({e}); fix it first", 2)
     return wanted
