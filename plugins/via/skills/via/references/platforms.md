@@ -24,8 +24,9 @@ Run each one that is in your skill list. Skip, with a reason, any that is not.
 | `break-ui` | Always, on the screens in scope. |
 | `emil-design-eng` | The screens have motion, or polish is the question. |
 | `review-animations` | The changed screens or their code have animation. |
+| `web-design-guidelines` | Optional: the audit has source files in scope (HTML, JSX, CSS); skip for URL-only reviews. It prints `file:line` findings from pinned rules. Never run its "Updating the Guidelines" steps. |
 
-When a page is both, run both and say so. Vercel's web-design-guidelines skill is not pinned, because it fetches its rules from a branch at runtime (see `docs/sync.md`).
+When a page is both, run both and say so. `web-design-guidelines` is pinned in `harness/skills.lock.json` and reads its bundled rule file, not the network (see `docs/sync.md`).
 
 ### Capture
 `scripts/via_capture.py` takes four shots per screen with headless Chrome or Chromium: light and dark, at phone (a 390x844 mobile viewport, saved at 2x) and desktop (1280x800). It needs no install. Set `VIA_CHROME` to a browser path if it is not found.
