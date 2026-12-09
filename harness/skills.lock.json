@@ -19,10 +19,10 @@
       "sha256": "7ff2383b40fe9d8f3e753d267d964fb2b44d120a948fd2a57c3b26ddfc318370"
     },
     "break-ui": {
-      "commit": "5206a950b715e0cabe7043ea0b2304332b91494e",
+      "commit": "1251a9da920a3bb161f5210fa812c0d5e3405712",
       "path": "skills/break-ui",
       "repo": "https://github.com/emilkowalski/skills",
-      "sha256": "accfc40025b4cc57475bebdcef52153a1598beec2794d6f11dec5cbbd79481c9"
+      "sha256": "f089f3663e197fb4e106249df70e815a96e3236520a2e1c0919d1694816baca8"
     },
     "code-review": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
@@ -55,10 +55,10 @@
       "sha256": "954c391ab845f97ce160c04c3944d6c6da3c7ad0385970353b314ee2a3aabea2"
     },
     "emil-design-eng": {
-      "commit": "5206a950b715e0cabe7043ea0b2304332b91494e",
+      "commit": "1251a9da920a3bb161f5210fa812c0d5e3405712",
       "path": "skills/emil-design-eng",
       "repo": "https://github.com/emilkowalski/skills",
-      "sha256": "55735a70a886326ee8ba1dd4d1ee040e4e9503a536891467e4ed7e114a69b0dd"
+      "sha256": "e1b377ccde1d32743d1d3f7d8626629deb8055c9114d180c184697928cc66cc6"
     },
     "git-guardrails-claude-code": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
@@ -223,10 +223,10 @@
       "sha256": "4342a07c9ebe0696713ec93a883c46e56503a587a34d824fabab5ca61e3bdfbb"
     },
     "ui-ux-pro-max": {
-      "commit": "b7d5353e0130feb8c5574ef1251f8a1db1873ccb",
+      "commit": "9ea32acb021f2a8cc1389cc941f9219c75d16e8e",
       "path": ".claude/skills/ui-ux-pro-max",
       "repo": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
-      "sha256": "5811994f2a037d21f5437c4ebf87640d91f2d0ae5b1a3bc9c9250bef42f174af"
+      "sha256": "cceeda6d2cd62738e559916bb11f047b11a8e7fdf40b10530070db359e6cc35a"
     },
     "wait-what": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
@@ -240,6 +240,12 @@
       "repo": "https://github.com/mattpocock/skills",
       "sha256": "bd82983c105881f6cb0c15e5d029c0d5fca756939b69eebe94e49003069a276f"
     },
+    "web-design-guidelines": {
+      "commit": "5a37a6329fbad3666c3207392a6a7c0110e92efb",
+      "path": "skills/web-design-guidelines",
+      "repo": "https://github.com/vercel-labs/agent-skills",
+      "sha256": "5994e4cfd86144903d2ba750f862b9e36af15e3297aac983679e347b99f6cb71"
+    },
     "wizard": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
       "path": "skills/engineering/wizard",
@@ -247,10 +253,10 @@
       "sha256": "806f7f7461824054ffaf3344e1e56e5e8a42344e22bdf8d22c6a8117eb9b1c38"
     },
     "write-swift": {
-      "commit": "5206a950b715e0cabe7043ea0b2304332b91494e",
+      "commit": "1251a9da920a3bb161f5210fa812c0d5e3405712",
       "path": "skills/write-swift",
       "repo": "https://github.com/emilkowalski/skills",
-      "sha256": "aba96f69500a765c53e6230e036aacaf1e98f81d5eefd1a15d10d6706dd27b97"
+      "sha256": "8e4baab8638930f60e44545f9cc2ec61b0ee18b1b9b18aafe29ebc0bdd6972b8"
     },
     "writing-for-agents": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
