@@ -160,6 +160,11 @@ def append_line(path, line):
         os.close(fd)
 
 
+def findings_only(folder):
+    names = set(os.listdir(folder)) if os.path.isdir(folder) else set()
+    return "findings.jsonl" in names and not names & {"decisions.jsonl", "report.md"}
+
+
 def report_dir(args, repo, key=None, guess=None, refuse_unknown=False):
     parent = os.path.join(report_root(), project_name(repo) or "project", "reports")
     refuse_inside_checkout(parent, repo)
@@ -167,6 +172,8 @@ def report_dir(args, repo, key=None, guess=None, refuse_unknown=False):
     if not args.date:  # a name keeps one folder across days: the newest one made for it
         for candidate in (name, guess):  # guess: render's ticket key from the branch, tried only with no name
             same = dated_folders(parent, candidate) if candidate else []
+            if not name:
+                same = [d for d in same if not findings_only(os.path.join(parent, d))]
             if same:
                 return os.path.join(parent, same[-1])
             if name:
@@ -175,7 +182,8 @@ def report_dir(args, repo, key=None, guess=None, refuse_unknown=False):
     if not DATE_RE.match(date):
         die("--date must look like 2026-11-19.", 2)
     if not name:  # render: take the one report of that date
-        found = sorted(d for d in os.listdir(parent) if d.startswith(date + "-")) if os.path.isdir(parent) else []
+        found = sorted(d for d in os.listdir(parent) if d.startswith(date + "-")
+                       and not findings_only(os.path.join(parent, d))) if os.path.isdir(parent) else []
         if len(found) != 1:
             die("%d reports for %s; pass --name." % (len(found), date), 2)
         name = found[0][len(date) + 1:]
@@ -238,10 +246,9 @@ def cmd_decide(args):
 KINDS = ("full", "delta")
 SEVERITIES = ("high", "med", "low")
 OUTCOMES = ("fixed", "rejected", "follow-up", "note", "open")
-REVIEWER_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
-FINDING_ONLY = ("id", "severity", "confidence", "outcome", "reason")  # what --none leaves out
-FINDING_EXAMPLE = ('session_report.py finding NFX-344 --round 2 --kind full --reviewer reviewer-high --id H1 '
-                   '--severity high --confidence 85 --outcome rejected --reason "The caller already checks it"')
+NONE_REFUSES = ("id", "severity", "confidence", "outcome", "reason")
+FINDING_EXAMPLE = ('session_report.py finding NFX-344 --round 2 --kind full --reviewer reviewer-high --id=\'H1\' '
+                   '--severity high --confidence 85 --outcome rejected --reason=\'The caller already checks it\'')
 
 
 def finding_problems(key, values, none):
@@ -253,13 +260,13 @@ def finding_problems(key, values, none):
         problems.append("--round is a whole number from 1 to 99.")
     if values["kind"] not in KINDS:
         problems.append("--kind is one of: %s." % ", ".join(KINDS))
-    if not REVIEWER_RE.fullmatch(values["reviewer"]) or len(values["reviewer"]) > 64:
+    if not SLUG_RE.match(values["reviewer"]) or len(values["reviewer"]) > 64:
         problems.append("--reviewer is the agent's name in kebab case, at most 64 characters.")
     if none:
-        problems += ["--none logs a round with no findings, so it takes no --%s." % f for f in FINDING_ONLY if values[f]]
+        problems += ["--none logs a round with no findings, so it takes no --%s." % f for f in NONE_REFUSES if values[f]]
         return problems
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", values["id"]):
-        problems.append("--id is the finding's ID as reported: letters, digits, dots, hyphens, underscores, at most 64.")
+    if not re.fullmatch(r"[^\s`]{1,128}", values["id"]) or not values["id"].isprintable():
+        problems.append("--id is the finding's ID as reported: at most 128 characters, no spaces or backticks.")
     if values["severity"] not in SEVERITIES:
         problems.append("--severity is one of: %s." % ", ".join(SEVERITIES))
     if not re.fullmatch(r"[0-9]{1,2}|100|none", values["confidence"]):
@@ -269,14 +276,14 @@ def finding_problems(key, values, none):
     reason = values["reason"]
     if not reason and values["outcome"] != "fixed":
         problems.append("--reason is empty: every outcome but fixed needs one.")
-    if len(reason) > 300 or re.search(r"[\x00-\x1f\x7f`]", reason):
-        problems.append("--reason is one line of at most 300 characters, with no backticks: never quote code.")
+    if len(reason) > 300 or "`" in reason or not reason.isprintable():
+        problems.append("--reason is one printable line of at most 300 characters, with no backticks: never quote code.")
     return problems
 
 
 def cmd_finding(args):
     key = (args.key or "").strip()
-    values = {f: (getattr(args, f) or "").strip() for f in ("round", "kind", "reviewer") + FINDING_ONLY}
+    values = {f: (getattr(args, f) or "").strip() for f in ("round", "kind", "reviewer") + NONE_REFUSES}
     problems = finding_problems(key, values, args.none)
     if any(has_secret(v) for v in [key] + list(values.values())):
         problems.append("a value looks like a secret. Nothing was written.")
@@ -719,8 +726,8 @@ def main():
         "Append what became of one review finding, or with --none a round that found nothing.\n"
         "A refusal names every bad field at once and writes nothing.\n\nExample:\n  " + FINDING_EXAMPLE))
     f.add_argument("key", nargs="?")  # and no choices or types below: argparse stops at the first bad field
-    for field in ("round", "kind", "reviewer") + FINDING_ONLY:
-        f.add_argument("--" + field)
+    for field in ("round", "kind", "reviewer") + NONE_REFUSES:
+        f.add_argument("--" + field, nargs="?")
     f.add_argument("--none", action="store_true", help="the round had no findings")
     f.set_defaults(func=cmd_finding, name=None, date=None)
     r = sub.add_parser("render")

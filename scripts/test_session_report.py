@@ -1000,7 +1000,7 @@ class FindingLog(unittest.TestCase):
         self.assertEqual(rows[0], {"key": "NFX-344", "round": 2, "kind": "full", "reviewer": "reviewer-high",
                                    "id": "H1", "severity": "high", "confidence": 85, "outcome": "rejected",
                                    "reason": "The caller already checks it"})
-        self.assertTrue(r.stdout.strip().endswith("-NFX-344/findings.jsonl"), r.stdout)
+        self.assertTrue(r.stdout.strip().endswith(os.path.join("-NFX-344", "findings.jsonl")), r.stdout)
 
     def test_every_outcome_is_accepted_and_only_fixed_needs_no_reason(self):
         self.assertEqual(self.finding(outcome="fixed", reason=None).returncode, 0)
@@ -1025,6 +1025,18 @@ class FindingLog(unittest.TestCase):
         self.assertEqual(self.finding(reviewer="argon", id="A1", confidence="none").returncode, 0)
         self.assertIsNone(self.rows()[0]["confidence"])
 
+    def test_ids_built_from_file_names_are_kept_as_reported(self):
+        ids = ["__init__.py-missing-check", ".gitignore-leak", "[id].tsx-null", "app/a.kt-null", "x" * 128]
+        for one in ids:
+            with self.subTest(id=one):
+                self.assertEqual(self.finding(id=one).returncode, 0)
+        self.assertEqual([e["id"] for e in self.rows()], ids)
+
+    def test_a_value_may_start_with_a_dash_after_an_equals_sign(self):
+        r = self.finding("--id=-x", "--reason=--mark runs later", id=None, reason=None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.rows()[0]["id"], self.rows()[0]["reason"]), ("-x", "--mark runs later"))
+
     def test_every_bad_field_is_named_in_one_message(self):
         self.refused(self.cli("finding"), "ticket key", "--round", "--kind", "--reviewer", "--id", "--severity",
                      "--confidence", "--outcome")
@@ -1032,13 +1044,31 @@ class FindingLog(unittest.TestCase):
                                   severity="critical", confidence="101", outcome="done"),
                      "ticket key", "--round", "--kind", "--reviewer", "--id", "--severity", "--confidence", "--outcome")
 
+    def test_a_flag_with_no_value_is_named_with_the_other_bad_fields(self):
+        r = self.cli("finding", "NFX-344", "--round", "0", "--kind", "full", "--reviewer", "r", "--id", "--severity",
+                     "--confidence", "5", "--outcome", "fixed")
+        self.refused(r, "--round", "--id", "--severity")
+
     def test_each_bad_value_alone_is_refused(self):
         for flag, values in (("round", (None, "", "x", "-1", "1.5")), ("kind", (None, "Full")), ("reviewer", (None, " ")),
-                             ("id", (None, "x" * 65)), ("severity", (None, "HIGH")), ("confidence", (None, "-1", "abc")),
+                             ("id", (None, "a`b", "x" * 129)), ("severity", (None, "HIGH")), ("confidence", (None, "-1", "abc")),
                              ("outcome", (None, "none")), ("reason", ("   ", "x" * 301, "two\nlines"))):
             for value in values:
                 with self.subTest(flag=flag, value=value):
                     self.refused(self.finding(**{flag: value}), "--" + flag)
+
+    def test_a_findings_folder_never_hides_the_report_render_would_pick(self):
+        self.assertEqual(self.cli("decide", "NFX-344", "--decision", "d", "--why", "w", "--rejected", "r", "--evidence",
+                                  "scripts/test_session_report.py:1", "--result", "ok", "--name", "wave", "--new").returncode, 0)
+        r = self.finding()
+        self.assertEqual(r.returncode, 0)
+        open(os.path.join(os.path.dirname(r.stdout.strip()), ".DS_Store"), "w").close()
+        r = self.cli("render")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-wave", r.stdout)
+
+    def test_a_reason_that_cannot_be_encoded_is_refused(self):
+        self.refused(self.finding(reason="bad \udcff byte"), "--reason")
 
     def test_quoted_code_is_refused(self):
         self.refused(self.finding(reason="`os.remove(path)` is safe"), "--reason", "never quote code")
@@ -1069,7 +1099,7 @@ class FindingLog(unittest.TestCase):
         self.cli("decide", "NFX-344", "--decision", "d", "--why", "w", "--rejected", "r", "--evidence", "#1",
                  "--result", "ok", "--date", "2026-11-19")
         r = self.finding()
-        self.assertTrue(r.stdout.strip().endswith("2026-11-19-NFX-344/findings.jsonl"), r.stdout)
+        self.assertTrue(r.stdout.strip().endswith(os.path.join("2026-11-19-NFX-344", "findings.jsonl")), r.stdout)
 
     def test_an_unwritable_folder_is_a_plain_error(self):
         with open(self.root, "w") as f:
