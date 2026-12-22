@@ -1096,7 +1096,7 @@ class GateBudget(unittest.TestCase):
     def test_home_hook(self):
         for win in (False, True):
             with self.subTest(win=win):
-                cfg = json.loads(nousfx_sync.merge_settings("", "/h/.claude/hooks/review-gate.py", win, prefix="me"))
+                cfg = json.loads(nousfx_sync.merge_settings("", {"review-gate.py": "/h/.claude/hooks/review-gate.py"}, win, prefix="me"))
                 self.assert_agrees(cfg["hooks"]["PreToolUse"][0]["hooks"][0])
 
     def test_project_asset(self):
@@ -1106,6 +1106,57 @@ class GateBudget(unittest.TestCase):
     def test_agy_hook(self):
         cfg = json.loads(nousfx_agy.hooks_text("/a/agy_gate.py", "python3", ["a" * 64] * 3))
         self.assert_agrees(cfg["nousfx-review-gate"]["PreToolUse"][0]["hooks"][0])
+
+
+class ContextWarnCloud(Fixture):
+    """NFX-188: the cloud route of the context-size warning: a refreshed copy, and a guarded entry in the asset."""
+    REL = (".claude", "hooks", "context_warn.py")
+
+    def setUp(self):
+        super().setUp()
+        self.proj = os.path.join(self.tmp, "proj")
+        os.makedirs(self.proj)
+
+    def files(self, *rel):
+        return os.path.join(self.proj, *rel)
+
+    def entries(self):
+        cfg = jload(os.path.join(ROOT, "claude", "skills", "project-setup", "assets", "settings.json"))
+        return [cfg["hooks"].get(event, []) for event in ("PostToolUse", "UserPromptSubmit")]
+
+    def test_a_stale_copy_is_refreshed_and_a_missing_one_is_not_created(self):
+        self.ok("--project", self.proj, "--tools", "claude")
+        self.assertFalse(os.path.exists(self.files(*self.REL)))
+        write(self.files(*self.REL), "stale\n")
+        self.ok("--project", self.proj, "--tools", "claude")
+        self.assertEqual(read(self.files(*self.REL)), read(os.path.join(ROOT, "claude", "hooks", "context_warn.py")))
+
+    def test_the_asset_registers_it_on_both_events(self):
+        for groups in self.entries():
+            self.assertEqual(len(groups), 1)
+            self.assertNotIn("matcher", groups[0])
+            self.assertEqual(groups[0]["hooks"][0]["timeout"], 5)
+        self.assertEqual(self.entries()[0], self.entries()[1])
+
+    def test_both_guards_let_it_run_only_with_a_copy_and_no_global_hook(self):
+        command = self.entries()[0][0]["hooks"][0]["command"]
+        home = os.path.join(self.tmp, "guard home")
+
+        def run():
+            r = subprocess.run(["sh", "-c", command], capture_output=True, text=True, input="{}",
+                               env={**os.environ, "HOME": home, "CLAUDE_PROJECT_DIR": self.proj})
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return r.stdout.strip()
+
+        self.assertEqual(run(), "", "the project has no copy")
+        write(self.files(*self.REL), "print('ran')\n")
+        self.assertEqual(run(), "ran")
+        write(os.path.join(home, ".claude", "hooks", "context_warn.py"), "print('global')\n")
+        self.assertEqual(run(), "")
+
+    def test_project_setup_lists_the_file(self):
+        self.assertIn("`.claude/hooks/context_warn.py`",
+                      read(os.path.join(ROOT, "claude", "skills", "project-setup", "SKILL.md")))
 
 
 class DelegationSplit(unittest.TestCase):

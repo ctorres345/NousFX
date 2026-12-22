@@ -406,13 +406,13 @@ class DriftHookRegistration(Base):
         self.assertEqual(entries[0]["matcher"], "startup")
 
     def test_tools_list_is_passed_through_in_the_order_given(self):
-        cfg = json.loads(nousfx_sync.merge_settings(None, "/g/review-gate.py", False,
-                                                    ("/h/nousfx-drift.py", "/r", ("claude", "agy")), prefix="me"))
+        cfg = json.loads(nousfx_sync.merge_settings(None, {"nousfx-drift.py": "/h/nousfx-drift.py"}, False, "/r",
+                                                    ("claude", "agy"), prefix="me"))
         cmd = cfg["hooks"]["SessionStart"][0]["hooks"][0]["command"]
         self.assertEqual(cmd, 'python3 -I -B "/h/nousfx-drift.py" --repo "/r" --tools claude,agy')
 
-    def test_without_drift_arguments_only_the_gate_is_registered(self):
-        cfg = json.loads(nousfx_sync.merge_settings(None, "/g/review-gate.py", False, prefix="me"))
+    def test_only_the_hooks_with_a_path_are_registered(self):
+        cfg = json.loads(nousfx_sync.merge_settings(None, {"review-gate.py": "/g/review-gate.py"}, False, prefix="me"))
         self.assertEqual(list(cfg["hooks"]), ["PreToolUse"])
 
     def test_second_sync_replaces_the_entry_and_keeps_other_session_hooks(self):
@@ -537,9 +537,49 @@ class TestfailRunningRegistration(Base):
         for base, _, files in os.walk(os.path.join(self.home, ".gemini")):
             self.assertNotIn("testfail-running.py", files, base)
 
-    def test_testfail_running_is_off_without_the_keyword(self):
-        cfg = json.loads(nousfx_sync.merge_settings(None, "/g/review-gate.py", False, prefix="me"))
+    def test_testfail_running_is_off_without_a_path(self):
+        cfg = json.loads(nousfx_sync.merge_settings(None, {"review-gate.py": "/g/review-gate.py"}, False, prefix="me"))
         self.assertEqual(len(cfg["hooks"]["PreToolUse"]), 1)
+
+
+class ContextWarnHook(Base):
+    """NFX-188: Claude's hooks come from one table, and the context-size warning is one row of it."""
+
+    def commands(self, event):
+        cfg = json.loads(read(self.settings))
+        return [h["command"] for e in cfg["hooks"].get(event, []) for h in e["hooks"]]
+
+    def test_registered_once_on_both_events_after_two_syncs(self):
+        script = os.path.join(self.home, ".claude", "hooks", "context_warn.py")
+        for _ in range(2):
+            self.assertEqual(self.sync().returncode, 0)
+            for event in ("PostToolUse", "UserPromptSubmit"):
+                self.assertEqual(self.commands(event), [f'python3 -I -B "{script}"'])
+        self.assertTrue(os.path.exists(script))
+        entry = json.loads(read(self.settings))["hooks"]["PostToolUse"][0]
+        self.assertNotIn("matcher", entry, "it must run on every tool")
+        self.assertEqual(entry["hooks"][0]["timeout"], 5)
+        self.assertIn("review-gate.py", self.commands("PreToolUse")[0])
+        self.assertEqual(self.sync("--check").returncode, 0)
+
+    def test_every_table_row_is_copied_and_registered(self):
+        self.sync()
+        for row in nousfx_sync.CLAUDE_HOOKS:
+            self.assertTrue(os.path.exists(os.path.join(self.home, ".claude", "hooks", row.file)), row.file)
+            for event in row.events:
+                self.assertEqual(sum(f'{row.file}"' in c for c in self.commands(event)), 1, (row.file, event))
+
+    def test_hooks_the_user_added_stay(self):
+        write(self.settings, json.dumps({"hooks": {"PostToolUse": [
+            {"matcher": "Edit", "hooks": [{"type": "command", "command": "mine.sh"}]}]}}))
+        self.sync()
+        self.assertEqual(self.commands("PostToolUse")[0], "mine.sh")
+        self.assertEqual(len(self.commands("PostToolUse")), 2)
+
+    def test_not_copied_for_agy(self):
+        self.sync("--tools", "claude,agy")
+        for base, _, files in os.walk(os.path.join(self.home, ".gemini")):
+            self.assertNotIn("context_warn.py", files, base)
 
 
 class RulesBudget(Base):
@@ -961,7 +1001,7 @@ class NousBoard(Base):
         self.assertEqual(read(self.settings), "{}\n")
 
     def test_windows_hook_runs_node_and_makes_no_cli_link(self):
-        cfg = json.loads(nousfx_sync.merge_settings(None, "/g/review-gate.py", True, prefix="me",
+        cfg = json.loads(nousfx_sync.merge_settings(None, {"review-gate.py": "/g/review-gate.py"}, True, prefix="me",
                                                     board='node "C:/c/NousBoard/bin/board.mjs" hook'))
         self.assertEqual(cfg["hooks"]["Stop"][0]["hooks"][0]["command"], 'node "C:/c/NousBoard/bin/board.mjs" hook')
         self.assertEqual(nousfx_board.hook_command(self.home, self.clone, True, lambda p: p),
@@ -971,9 +1011,9 @@ class NousBoard(Base):
     def test_merge_settings_removes_board_entries_and_leaves_others(self):
         current = json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "/x/.local/bin/board hook"}]},
                                                  {"hooks": [{"type": "command", "command": "echo mine"}]}]}})
-        cfg = json.loads(nousfx_sync.merge_settings(current, "/g/review-gate.py", False, prefix="me", board=False))
+        cfg = json.loads(nousfx_sync.merge_settings(current, {"review-gate.py": "/g/review-gate.py"}, False, prefix="me", board=False))
         self.assertEqual(cfg["hooks"]["Stop"], [{"hooks": [{"type": "command", "command": "echo mine"}]}])
-        untouched = json.loads(nousfx_sync.merge_settings(current, "/g/review-gate.py", False, prefix="me"))
+        untouched = json.loads(nousfx_sync.merge_settings(current, {"review-gate.py": "/g/review-gate.py"}, False, prefix="me"))
         self.assertEqual(len(untouched["hooks"]["Stop"]), 2, "board=None leaves the entries alone")
 
 

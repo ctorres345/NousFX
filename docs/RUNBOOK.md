@@ -151,6 +151,12 @@ for c in 'gh pr create' 'ls'; do printf '{"tool_name":"Bash","cwd":"%s","tool_in
 
 Expected: `gh pr create -> exit 2` and `ls -> exit 0`.
 
+By hand, in a live Claude Code session on a synced machine:
+
+| Check | Do | Expect |
+|---|---|---|
+| Context size warning (NFX-188) | In any repo, add `[context_warn]` with `first = 1000` to `.nousfx/project.toml` without committing it. Start a new session there and ask for two or three small commands, such as `ls`. Then undo the edit | After the first or second command, "Context is at N tokens. Finish the current step, run /handoff, then suggest a new session." appears once and Claude acts on it. Later commands stay quiet. Result: pending |
+
 For agy and for a real machine, also check by hand in a live session: rules show up (ask it for its rules), skills are listed, the Atlassian server answers, and `gh pr create` is denied without a review. agy has no Skill tool and no session-start event, so its rules carry the instructions.
 
 Results (a dash means not run yet; each cell gets a date when it is):
