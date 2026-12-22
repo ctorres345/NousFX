@@ -111,8 +111,8 @@ class ReviewLoopSkill(unittest.TestCase):
         """NFX-83: the evidence ask, tie-breaker and prototype still get their context."""
         self.assertIn("in a full review of the diff (each round's call and the `reviewer-deep` final pass)",
                       self.text)
-        self.assertIn("Only these get more than that, sent as written: the evidence ask (step 4), "
-                      "the tie-breaker's both positions (Fable offers) and the prototype (below).", self.text)
+        self.assertIn("Only these get more than that, sent as written: flag/deletion reasons, "
+                      "the evidence ask (step 4), the tie-breaker's both positions (Fable offers) and the prototype (below).", self.text)
         self.assertIn("against the ticket (and the prototype, if any)", self.text)
         self.assertNotIn("against the ticket alone", self.text)
 

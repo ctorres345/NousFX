@@ -1,6 +1,7 @@
 Read this before the Delta round and just before `--mark` in Record the review (NFX-344). It holds the delta round's edge cases and says how to log each finding's outcome. "Step 1" means SKILL.md's Step 1 section.
 
 ## Delta round details
+- Besides what SKILL.md lists, the call gets the comment flags left and the comments deleted since `<tree1>`, each with its reason (`references/comments.md`).
 - A problem found after the delta round, or a real `high` or `med` at 60 or more that it finds outside a fix, is not fixed: it is open and counted in `--findings`, and the fix needs a new review loop.
 - Argon, the Gemini code check, a tie-breaker and a call that only asks for evidence or a re-emitted finding do not move `<tree1>`: none of them reviews the whole tree. If `<tree1>` equals `<tree2>`, there is no unseen fix.
 - If rounds remain after a Fable pass or the final Argon call, the extra round those references ask for comes first.
