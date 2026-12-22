@@ -52,7 +52,7 @@ For round N = 1..cap:
    - Tests break and you cannot repair them within this round.
    - Only `low` findings, `med` findings under 60 and findings you already rejected remain.
 
-After the last round (the cap after any Tier 0/1 raise), stop regardless of remaining findings. However the loop ends (clean, early stop, tie-breaker or cap), the dispositions, the delta round, the final Argon call and Record the review follow (see Dispositions, Delta round and Gemini checks).
+After the last round (the cap after any Tier 0/1 raise), stop regardless of remaining findings. However the loop ends (clean, early stop, tie-breaker or cap), the dispositions, the final Argon call, the delta round and Record the review follow (see Dispositions, Delta round and Gemini checks).
 
 ## Fable offers (interactive only)
 Read `references/fable.md` at Tier 3 or a finding tie. Not at Tier 0/1, unattended or `/goal`.
@@ -84,17 +84,18 @@ When the loop ends, every finding has one outcome. `rejected` is not a dispositi
 Unattended runs follow the same rules; the drafts and notes stay in the PR body.
 
 ## Delta round
-After the loop and any Fable pass, fix the `fix-now` lows. Then one round with the tier's reviewer sees only the fix diff, built without stash or commit:
-1. Before the first such fix, write a snapshot tree with a temporary index in the scratchpad: `GIT_INDEX_FILE=<tmp> git read-tree HEAD && GIT_INDEX_FILE=<tmp> git add -A && GIT_INDEX_FILE=<tmp> git write-tree` (that is `<tree1>`).
-2. After the fixes, write `<tree2>` the same way.
+Run it whenever the final tree holds a fix no reviewer has seen, whatever its severity and however the loop ended: a `fix-now` low, or a fix from the last round at the cap or made after the tie-breaker, the Fable final pass or the final Argon call. Skip it only when there is no such fix. Do it after all of those (details: `references/findings.md`). One round with the tier's reviewer sees only the fix diff, built without stash or commit:
+1. Before each call of the tier's reviewer, and of `reviewer-deep` on the whole diff, write a snapshot tree with a temporary index in the scratchpad: `GIT_INDEX_FILE=<tmp> git read-tree HEAD && GIT_INDEX_FILE=<tmp> git add -A && GIT_INDEX_FILE=<tmp> git write-tree`. The newest is `<tree1>`; if it is unknown, review the full diff.
+2. After the last fix, write `<tree2>` the same way.
 3. The scope is `git diff <tree1> <tree2>`. Send it with the IDs of the findings it closes, the output format and the 15-call budget of step 2, and no builder summary.
 
-- It is one round and does not count toward the cap, and it is not a Tier 0/1 extra round. Skip it when no `fix-now` low was fixed.
-- A real `high`, or a `med` at 60 or more, found in a fix: revert that fix and mark its finding `follow-up`. There is no second delta round. A `low` it finds becomes a `note`.
+- It is one round and does not count toward the cap, and it is not a Tier 0/1 extra round.
+- A real `high`, or a `med` at 60 or more, found in a fix: revert that fix. Then the finding of a fixed `high` or `med` is open and counted in `--findings`, never a `follow-up`; a fixed low's finding becomes a `follow-up`. There is no second delta round. A `low` it finds becomes a `note`.
+- After it, only revert: a fix made later is one no reviewer has seen.
 - Then run `tier.py` again as after any fix round. No suite run here: `run-check --stamp` tests the final tree.
 
 ## Record the review (last step)
-Last step of every run, before Open the PR: read `references/record.md` and do all of it. In short: (after any Fable final pass) make the final Argon call if Gemini checks calls for one, then `run-check --stamp`, the `prove.py` proofs and `--mark` (it also defines `<gate>` and `python`). Without a mark the PR gate blocks `gh pr create`.
+Last step of every run, before Open the PR: read `references/record.md` and do all of it. In short: (after any Fable final pass) make the final Argon call if Gemini checks calls for one, then the delta round, then `run-check --stamp`, the `prove.py` proofs and `--mark` (it also defines `<gate>` and `python`). Without a mark the PR gate blocks `gh pr create`. Just before `--mark`, log each finding's outcome, and every round with none, with `scripts/session_report.py finding` (`references/findings.md`).
 
 ## Open the PR
 Before any PR create (`gh pr create` or a create-PR tool): stage every change, untracked files included (`git add -A`), and commit it (the loop never commits; a commit keeps the tree, so the mark stays valid). Run `python3 <gate> attest` (`<gate>` and `python` as for `--mark`) and put its lines (`Review-Gate:`, `Review-Tier:`, and `Via-Check:` on a UI diff) in the PR body, each on its own line; a create-PR tool takes them in its body field. For `gh`, write the body file outside the repo (the scratchpad) in its own tool call, then run `gh pr create --body-file <literal path>` in the next one: the gate reads the file before the command runs, so a command that also writes or reads it sees the file missing or stale and is blocked, and a path built at run time (`$F`) is blocked too. If `attest` exits 2, follow the reason it prints on stderr (commit the reviewed changes, run `/via check`, or run the review loop again), then attest again. Copy its lines as printed. A later commit that changes files needs a new review and mark, then a new attest.

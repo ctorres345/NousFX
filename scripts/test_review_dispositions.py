@@ -61,9 +61,46 @@ class DeltaRound(unittest.TestCase):
         self.assertIn("git diff <tree1> <tree2>", self.sec)
         self.assertIn("GIT_INDEX_FILE", self.sec)
 
-    def test_a_bad_fix_is_reverted_to_follow_up(self):
+    def test_a_bad_fix_for_a_low_is_reverted_to_follow_up(self):
         self.assertIn("revert that fix", self.sec)
-        self.assertIn("`follow-up`", self.sec)
+        self.assertIn("a fixed low's finding becomes a `follow-up`", self.sec)
+
+    def test_runs_for_every_unseen_fix(self):
+        # NFX-344: it was skipped unless a fix-now low was fixed, so fixes from the last round went unreviewed.
+        for phrase in ("whenever the final tree holds a fix no reviewer has seen", "whatever its severity",
+                       "however the loop ended", "the last round at the cap", "the tie-breaker",
+                       "the Fable final pass", "the final Argon call", "Skip it only when there is no such fix"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.sec)
+        self.assertNotIn("Skip it when no `fix-now` low was fixed", self.sec)
+
+    def test_bad_high_or_med_fix_stays_open(self):
+        for phrase in ("the finding of a fixed `high` or `med` is open and counted in `--findings`",
+                       "never a `follow-up`"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.sec)
+        self.assertNotIn("mark its finding `follow-up`", self.sec)
+
+    def test_snapshot_is_taken_before_each_review(self):
+        self.assertIn("Before each call of the tier's reviewer", self.sec)
+        self.assertIn("unknown, review the full diff", self.sec)
+        self.assertNotIn("Before the first such fix", self.sec)
+
+    def test_nothing_is_fixed_after_it(self):
+        self.assertIn("After it, only revert", self.sec)
+        record = read("claude", "skills", "review-loop", "references", "record.md")
+        self.assertNotIn("repair or revert it", record)
+        self.assertIn("revert it, never repair it", record)
+
+    def test_one_delta_round_follows_the_final_argon_call(self):
+        self.assertIn("the final Argon call, the delta round and Record the review follow", SKILL)
+        record = read("claude", "skills", "review-loop", "references", "record.md")
+        body = record.split("## Record the review")[1]
+        self.assertLess(body.index("final Argon call"), body.index("the delta round"))
+        self.assertLess(body.index("the delta round"), body.index("run-check --stamp"))
+        for name in ("fable.md", "gemini.md"):
+            with self.subTest(ref=name):
+                self.assertIn("the delta round reviews it", read("claude", "skills", "review-loop", "references", name))
 
     def test_the_stamp_run_tests_the_final_tree(self):
         # NFX-138: the delta round adds no suite run of its own.
@@ -71,6 +108,28 @@ class DeltaRound(unittest.TestCase):
 
     def test_runs_before_record_the_review(self):
         self.assertLess(SKILL.index("## Delta round"), SKILL.index("## Record the review"))
+
+
+class FindingLog(unittest.TestCase):
+    """NFX-344: SKILL.md says when to log, references/findings.md says how."""
+
+    def test_skill_names_when_to_log(self):
+        sec = section(SKILL, "Record the review (last step)")
+        for phrase in ("before `--mark`", "`scripts/session_report.py finding`", "every round with none",
+                       "`references/findings.md`"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, sec)
+
+    def test_reference_holds_the_logging_rules(self):
+        ref = read("claude", "skills", "review-loop", "references", "findings.md")
+        for phrase in ("--none", "never quote code", "as reported", "never counts as a clean review", "say so and go on"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, ref)
+
+    def test_gate_doc_describes_the_delta_round(self):
+        text = read("docs", "review-gate.md")
+        self.assertIn("### Delta round and findings log (NFX-344)", text)
+        self.assertIn("findings.jsonl", text)
 
 
 class ProofCheck(unittest.TestCase):

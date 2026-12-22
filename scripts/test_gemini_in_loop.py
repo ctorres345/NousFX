@@ -71,8 +71,8 @@ class GeminiInLoop(unittest.TestCase):
         self.assertIn("make the final Argon call", section(LOOP, "Record the review"))
         self.assertIn("Then run `tier.py`, then Record the review", GEMINI)
 
-    def test_a_fix_after_the_final_call_gets_a_reviewer_or_counts_open(self):
-        for phrase in ("has no reviewer yet", "run one more round with the tier's reviewer", "count it as open in `--findings`",
+    def test_a_fix_after_the_final_call_gets_a_reviewer(self):
+        for phrase in ("has no reviewer yet", "run one more round with the tier's reviewer", "the delta round reviews it",
                        "apply the Step 1 rise rule", "first reached when no round remains", "not yet called in this loop",
                        "If Argon was already called in this loop",
                        "The final Argon call is made once per loop"):

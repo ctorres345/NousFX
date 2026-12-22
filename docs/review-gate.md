@@ -93,6 +93,21 @@ run-check --stamp ──► trusted check (as --mark) ──► pass, tree uncha
 - Any changed, added or removed file that git does not ignore changes the tree, so the stamp no longer matches and `--mark` runs the check. So do another branch, a changed command or timeout on the default branch, or a different source.
 - Limit: the key is readable by the same user, so this stops a stray write, not a deliberate forger. The mark itself is a plain file, and CI runs the check on every PR anyway.
 
+### Delta round and findings log (NFX-344)
+
+No review ends with a fix that no reviewer has seen.
+
+```
+loop ends ──► Fable pass, fix-now lows, final Argon call ──► unseen fix? ── no ──► stamp and mark
+                                                                 └─ yes ──► one delta round on the fix diff
+                                                                             └─ bad fix: revert it
+```
+
+- The delta round runs for any unseen fix, whatever its severity: also one from the last round at the cap. It is one round, outside the cap, over the diff from the last tree a reviewer saw to the final tree.
+- A serious problem in the fix for a `high` or `med` reverts that fix, and the finding stays open in `--findings`, so the gate blocks the PR. A reverted low becomes a `follow-up`.
+- After it only reverts are allowed. A fix that then fails `run-check --stamp` is reverted, not repaired.
+- Just before `--mark`, `session_report.py finding` appends each finding's outcome, and each round that found nothing, to `findings.jsonl` in the ticket's report folder. It is a record for later decisions about rounds: the gate does not read it, and a log error changes nothing in the mark.
+
 ### Proof stamp and the AC-Proof line (NFX-105)
 
 `claude/skills/review-loop/scripts/prove.py` runs a ticket's `Proof:` lines and stamps them, so a `/goal` condition can name one line instead of trusting a sentence.

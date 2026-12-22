@@ -951,5 +951,142 @@ class WatchLedger(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(ROOT, "releases-inside")))
 
 
+class FindingLog(unittest.TestCase):
+    """NFX-344: `finding` logs what became of each review finding, and each round that found nothing."""
+
+    FULL = {"--round": "2", "--kind": "full", "--reviewer": "reviewer-high", "--id": "H1", "--severity": "high",
+            "--confidence": "85", "--outcome": "rejected", "--reason": "The caller already checks it"}
+    KEYS = ["key", "time", "round", "kind", "reviewer", "id", "severity", "confidence", "outcome", "reason"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.join(self.tmp.name, "releases")
+        self.env = dict(os.environ, NOUSFX_REPORT_ROOT=self.root)
+
+    def cli(self, *args, env=None):
+        return subprocess.run([sys.executable, "-B", SCRIPT, *args], cwd=ROOT, env=env or self.env,
+                              capture_output=True, text=True)
+
+    def finding(self, *extra, key="NFX-344", **change):
+        """A valid call with some flags changed; a value of None leaves the flag out."""
+        flags = dict(self.FULL, **{"--" + k: v for k, v in change.items()})
+        return self.cli("finding", *([key] if key else []),
+                        *[a for f, v in flags.items() if v is not None for a in (f, v)], *extra)
+
+    def none(self, *extra):
+        return self.cli("finding", "NFX-344", "--round", "3", "--kind", "delta", "--reviewer", "reviewer", "--none", *extra)
+
+    def rows(self):
+        found = [os.path.join(b, "findings.jsonl") for b, _d, fs in os.walk(self.root) if "findings.jsonl" in fs]
+        self.assertEqual(len(found), 1)
+        with open(found[0], encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def refused(self, r, *phrases):
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("Stopped:", r.stderr)
+        for phrase in phrases:
+            self.assertIn(phrase, r.stderr)
+        self.assertFalse(os.path.exists(self.root), "something was written")
+
+    def test_finding_writes_one_entry_with_every_field(self):
+        r = self.finding()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(list(rows[0]), self.KEYS)
+        datetime.datetime.fromisoformat(rows[0].pop("time"))
+        self.assertEqual(rows[0], {"key": "NFX-344", "round": 2, "kind": "full", "reviewer": "reviewer-high",
+                                   "id": "H1", "severity": "high", "confidence": 85, "outcome": "rejected",
+                                   "reason": "The caller already checks it"})
+        self.assertTrue(r.stdout.strip().endswith("-NFX-344/findings.jsonl"), r.stdout)
+
+    def test_every_outcome_is_accepted_and_only_fixed_needs_no_reason(self):
+        self.assertEqual(self.finding(outcome="fixed", reason=None).returncode, 0)
+        for outcome in ("rejected", "follow-up", "note", "open"):
+            r = self.finding(outcome=outcome, reason=None)
+            self.assertEqual(r.returncode, 2, outcome)
+            self.assertIn("--reason", r.stderr)
+            self.assertEqual(self.finding(outcome=outcome).returncode, 0, outcome)
+        self.assertEqual([r["outcome"] for r in self.rows()], ["fixed", "rejected", "follow-up", "note", "open"])
+
+    def test_a_round_with_no_findings_is_logged(self):
+        self.assertEqual(self.none().returncode, 0)
+        row = self.rows()[0]
+        self.assertEqual(list(row), self.KEYS)
+        self.assertEqual((row["round"], row["kind"], row["reviewer"], row["outcome"]), (3, "delta", "reviewer", "none"))
+        self.assertEqual((row["id"], row["severity"], row["confidence"], row["reason"]), (None, None, None, ""))
+
+    def test_none_with_a_finding_field_is_refused(self):
+        self.refused(self.none("--id", "H1", "--outcome", "fixed"), "--none", "--id", "--outcome")
+
+    def test_a_source_without_confidence_logs_none(self):
+        self.assertEqual(self.finding(reviewer="argon", id="A1", confidence="none").returncode, 0)
+        self.assertIsNone(self.rows()[0]["confidence"])
+
+    def test_every_bad_field_is_named_in_one_message(self):
+        self.refused(self.cli("finding"), "ticket key", "--round", "--kind", "--reviewer", "--id", "--severity",
+                     "--confidence", "--outcome")
+        self.refused(self.finding(key="nfx-1", round="0", kind="partial", reviewer="The Reviewer", id="a b",
+                                  severity="critical", confidence="101", outcome="done"),
+                     "ticket key", "--round", "--kind", "--reviewer", "--id", "--severity", "--confidence", "--outcome")
+
+    def test_each_bad_value_alone_is_refused(self):
+        for flag, values in (("round", (None, "", "x", "-1", "1.5")), ("kind", (None, "Full")), ("reviewer", (None, " ")),
+                             ("id", (None, "x" * 65)), ("severity", (None, "HIGH")), ("confidence", (None, "-1", "abc")),
+                             ("outcome", (None, "none")), ("reason", ("   ", "x" * 301, "two\nlines"))):
+            for value in values:
+                with self.subTest(flag=flag, value=value):
+                    self.refused(self.finding(**{flag: value}), "--" + flag)
+
+    def test_quoted_code_is_refused(self):
+        self.refused(self.finding(reason="`os.remove(path)` is safe"), "--reason", "never quote code")
+
+    def test_a_secret_is_refused_and_never_echoed(self):
+        for flag in ("round", "kind", "reviewer", "id", "severity", "confidence", "outcome", "reason"):
+            with self.subTest(flag=flag):
+                r = self.finding(**{flag: GH_SECRET})
+                self.refused(r, "looks like a secret")
+                self.assertNotIn(GH_SECRET, r.stderr)
+        r = self.finding(key=GH_SECRET)
+        self.refused(r, "looks like a secret")
+        self.assertNotIn(GH_SECRET, r.stderr)
+
+    def test_the_refusal_example_is_a_valid_call(self):
+        r = self.cli("finding", "NFX-344")
+        self.refused(r)
+        example = [line for line in r.stderr.splitlines() if line.startswith("Example: ")][0]
+        argv = shlex.split(example[len("Example: "):])
+        self.assertEqual(self.cli(*argv[1:]).returncode, 0)
+
+    def test_the_same_id_twice_stays_two_entries(self):
+        self.finding(round="1", outcome="fixed", reason=None)
+        self.finding(round="2", outcome="open", reason="Its fix was reverted")
+        self.assertEqual([(r["round"], r["id"], r["outcome"]) for r in self.rows()], [(1, "H1", "fixed"), (2, "H1", "open")])
+
+    def test_entries_join_the_tickets_decision_folder(self):
+        self.cli("decide", "NFX-344", "--decision", "d", "--why", "w", "--rejected", "r", "--evidence", "#1",
+                 "--result", "ok", "--date", "2026-11-19")
+        r = self.finding()
+        self.assertTrue(r.stdout.strip().endswith("2026-11-19-NFX-344/findings.jsonl"), r.stdout)
+
+    def test_an_unwritable_folder_is_a_plain_error(self):
+        with open(self.root, "w") as f:
+            f.write("a file where the folder should be")
+        r = self.finding()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("Stopped: the finding was not logged", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_a_root_inside_the_repo_is_refused(self):
+        inside = os.path.join(ROOT, "scratch-findings")
+        r = self.cli("finding", "NFX-344", *[a for i in self.FULL.items() for a in i],
+                     env=dict(self.env, NOUSFX_REPORT_ROOT=inside))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("inside a git checkout", r.stderr)
+        self.assertFalse(os.path.exists(inside))
+
+
 if __name__ == "__main__":
     unittest.main()

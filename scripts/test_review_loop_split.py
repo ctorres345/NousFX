@@ -16,7 +16,7 @@ OLD_FABLE = [
     "db867c49385f5a947e4043a98243b3754901907f63728f21d80ee36a49953767",
     "d04852fd805953d350c9971a3ec51dcd408466a287bac26ee8776cb4b3c4252c",
     "e44ccf405bfc8216f855988db9e7b83f7f49ee0ded3b9176f8d9fc8eb29568ce",
-    "cc4d36c9164163f9f3422d7597f9d36f076ebd044eb9c030ffe835f25a766ccd",
+    "bdc0146ecdf90e5fcd8c1e2d4a046bbce53035a90a9c05333ea2b2a17810082d",  # NFX-344: the delta round reviews the fix, not counted open
 ]
 OLD_GEMINI = [
     "8017e6e6acdf0aeae6e4caaca46f897e3630b18d39b3164990fd195c7ca3f555",
@@ -34,14 +34,14 @@ OLD_GEMINI = [
     "1f888001ec8c984888dbc9a6c1c3b5bf842d668d070d0006c1cae917b3f0bdf2",
     "08c9ada1d824f476f3178fba56c779e13e6bcfe2fb93556ef7183660d3404b29",
     "762aec61f18826a8ca05cfcec4c59f828d7e44a288e281d7207f044a5bcb5656",
-    "8a27a2006ac826da45346beb6b183b01be3cec8b78f4c04fd7cefd43d03f9e1c",
+    "c6a56158418ad663c8db64f132a20c22bd11e76fae61a2894fec46987c872f45",  # NFX-344: the delta round reviews the fix, not counted open
 ]
 # NFX-210: the body of "Record the review" as it stood in SKILL.md before the move (0245037). NFX-218 rewrote its
 # "the check command itself still runs" sentence (a proof now reuses a matching check stamp), so the hash is of
 # that edited line; a later edit to it updates this hash the same way, with its ticket (NFX-213: `--base`,
-# NFX-298: explicit agy gate path).
+# NFX-298: explicit agy gate path, NFX-344: delta round before the stamp, revert only after it).
 OLD_RECORD = [
-    "438afe2dcdd8ffc558005bc03702eb9ecc6ada2500b73e0a641ec6ac52145b3f",
+    "4d2d7b24be0422dbbed0a23adf1a50779ee2772b14cf5d04892c2a1d6a07e79b",
 ]
 
 

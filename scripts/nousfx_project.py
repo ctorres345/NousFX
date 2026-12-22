@@ -55,7 +55,8 @@ COPIES = {
 # scripts/test_review_loop_skill_refs.py fails when SKILL.md names a file that is not here.
 SKILL_FILES = (("references", "fable.md"), ("references", "gemini.md"), ("references", "security.md"),
                ("references", "testfail.md"), ("references", "record.md"), ("references", "comments.md"),
-               ("references", "adr.md"), ("references", "failure-modes.md"), ("scripts", "tier.py"),
+               ("references", "adr.md"), ("references", "failure-modes.md"),
+               ("references", "findings.md"), ("scripts", "tier.py"),
                ("scripts", "testfail.py"), ("scripts", "suite_slot.py"), ("scripts", "prove.py"),
                ("scripts", "session_report.py"), ("scripts", "comment_check.py"), ("scripts", "adr_step.py"),
                ("scripts", "failure_modes.py"))
