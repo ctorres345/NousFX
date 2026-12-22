@@ -1,6 +1,7 @@
 Read this before the Delta round and just before `--mark` in Record the review (NFX-344). It holds the delta round's edge cases and says how to log each finding's outcome and put the findings table in the PR body. "Step 1" means SKILL.md's Step 1 section.
 
 ## Delta round details
+- After `<tree2>` is written and before the reviewer call, run `scripts/testfail.py delta --tree1 <tree1>` and act on its line (Before the delta round, in `references/testfail.md`): a fix to a check needs a test that fails on `<tree1>` and one of the nearest case it must still refuse or keep. "No suite run here" in SKILL.md is about the round after that call. Give the reviewer the line and the nearest cases.
 - Besides what SKILL.md lists, the call gets the comment flags left and the comments deleted since `<tree1>`, each with its reason (`references/comments.md`).
 - A problem found after the delta round, or a real `high` or `med` at 60 or more that it finds outside a fix, is not fixed: it is open and counted in `--findings`, and the fix needs a new review loop.
 - Argon, the Gemini code check, a tie-breaker and a call that only asks for evidence or a re-emitted finding do not move `<tree1>`: none of them reviews the whole tree. If `<tree1>` equals `<tree2>`, there is no unseen fix.

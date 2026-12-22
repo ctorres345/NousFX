@@ -99,12 +99,15 @@ No review ends with a fix that no reviewer has seen.
 
 ```
 loop ends ──► Fable pass, fix-now lows, final Argon call ──► unseen fix? ── no ──► stamp and mark
-                                                                 └─ yes ──► one delta round on the fix diff
-                                                                             └─ bad fix: revert it
+                                                                 └─ yes ──► testfail.py delta: a check fix has a failing test?
+                                                                             │ no: add the test, or revert the fix
+                                                                             └─► one delta round on the fix diff
+                                                                                  └─ bad fix: revert it
 ```
 
 - The delta round runs for any unseen fix, whatever its severity: also one from the last round at the cap. It is one round, outside the cap, over the diff from the last tree a reviewer saw to the final tree.
 - A serious problem in the fix for a `high` or `med` reverts that fix, and the finding stays open in `--findings`, so the gate blocks the PR. A reverted low becomes a `follow-up`.
+- Before the reviewer call, `testfail.py delta --tree1 <tree1>` compares the working tree with the last reviewed tree (NFX-242). A fix to a check (a hook, a gate, a refuse or keep rule) needs a test that fails on that tree, and one of the nearest case it must still refuse or keep, which the script cannot check. A production change with no changed test file is `no` at once, where `run` says `n/a`; docs, tests and comments alone are `n/a`. It prints a `Delta-Tests:` line, writes no stamp, and refuses with exit 2 when a half, or the wait for a suite slot, passes the `[check] timeout`. The gate does not read it.
 - After it only reverts are allowed. A fix that then fails `run-check --stamp` is reverted, not repaired.
 - Just before `--mark`, `session_report.py finding` appends each finding's outcome, and each round that found nothing, to `findings.jsonl` in the ticket's report folder. It is a record for later decisions about rounds: the gate does not read it, and a log error changes nothing in the mark. `session_report.py findings-table <KEY>` prints it as the `## Review findings` table for the PR body, so a retro needs no transcript (NFX-202).
 
@@ -213,7 +216,7 @@ testfail.py run (after the clone, both runs) ─┴─► a slot free? ── ye
 - One lock file per slot in `~/Library/Caches/nousfx/suite-slots` (macOS) or `$XDG_CACHE_HOME`/`~/.cache` (Linux), with the home folder from the user record, not `$HOME`, so a suite that moves `HOME` shares the same slots; `NOUSFX_SUITE_SLOT_DIR` overrides it. A slot is an exclusive `flock`, which the kernel drops when the holder exits in any way, so a killed run never leaves a slot behind. The file holds the holder's PID.
 - One slot per process tree: the holder exports `NOUSFX_SUITE_SLOT_HELD=<pid>:<file>`. The check the gate or testfail.py starts (usually `run_checks.py`), and a suite that runs `run_checks.py`, see a live holder there and take no second slot, so nothing waits on its own parent.
 - No limit, with a one-line note, on Windows (no `flock`), when the folder cannot be made, or when a project copy of testfail.py has no `suite_slot.py` next to it (re-run the sync).
-- A stuck wait means a live run holds every slot: `cat` the slot files for the PIDs, and stop that run if it hangs. Never delete a slot file or the folder: the holder keeps running on the removed file, so one more suite gets in (a waiter re-makes the folder and carries on).
+- A stuck wait means a live run holds every slot (only `testfail.py delta` gives up on its own): `cat` the slot files for the PIDs, and stop that run if it hangs. Never delete a slot file or the folder: the holder keeps running on the removed file, so one more suite gets in (a waiter re-makes the folder and carries on).
 - The `[check] timeout` starts after the slot is held: the gate's `run_check` takes it before it starts the command, and testfail.py before its first run. The gate loads `suite_slot.py` from `../skills/review-loop/scripts` next to it; CI and the cloud copy have none, so they run with no limit and a note.
 
 ### In CI

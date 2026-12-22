@@ -1024,12 +1024,14 @@ def adr_differences(root, path, text):
     return out
 
 
-def differences(root, base):
+def differences(root, base, only=None):
     """([(path, line or None, difference)] for every change since base that is more than comments, the number of
     changed files verify left to the suite: other languages and file types, deleted ones included). An extensionless
-    file takes its language from BASE, since the edit may have deleted its shebang."""
+    file takes its language from BASE, since the edit may have deleted its shebang. `only`: look at these paths."""
     out, unchecked = [], 0
     for status, path, mode_changed in sorted(changed_files(root, base), key=lambda p: p[1]):
+        if only is not None and path not in only:
+            continue
         if status == "M" and mode_changed:
             out.append((path, None, "mode changed (the executable bit)"))
         ext = os.path.splitext(path)[1].lower()

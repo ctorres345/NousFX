@@ -121,7 +121,7 @@ class ReviewLoopSplit(unittest.TestCase):
         skill = read("SKILL.md")
         self.assertIn("## Test-fail check\n", skill)
         stub = skill.split("## Test-fail check\n")[1].split("\n")[0]
-        for word in ("references/testfail.md", "after Step 0", "Record the review"):
+        for word in ("references/testfail.md", "after Step 0", "Delta round", "Record"):
             self.assertIn(word, stub)
         ref = read("references", "testfail.md")
         self.assertTrue(ref.startswith("Read this after Step 0"))

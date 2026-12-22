@@ -124,6 +124,21 @@ class DeltaRound(unittest.TestCase):
                 self.assertIn(printed, RECORD)
                 self.assertIn(printed, prove)
 
+    def test_a_check_fix_needs_a_failing_test_before_the_reviewer_call(self):
+        # NFX-242: after the delta round only reverts are allowed, so a missing test must show before it.
+        self.assertIn("Read `references/testfail.md` after Step 0, in Delta round and Record.", section(SKILL, "Test-fail check"))
+        self.assertIn("(details: `references/findings.md`). One round with the tier's reviewer", self.sec)
+        details = section(read("claude", "skills", "review-loop", "references", "findings.md"), "Delta round details")
+        for phrase in ("before the reviewer call", "scripts/testfail.py delta --tree1 <tree1>", "references/testfail.md"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, details)
+        self.assertIn("`testfail.py delta` before its reviewer call", RECORD)
+        rules = section(read("claude", "skills", "review-loop", "references", "testfail.md"), "Before the delta round")
+        for phrase in ("no failing test", "a hook, a gate, a refuse or keep rule", "write `<tree2>` again",
+                       "the nearest case the check must still refuse or keep", "match each check fix to a `failing:` line", "never skip the delta round"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, rules)
+
     def test_the_stamp_run_tests_the_final_tree(self):
         # NFX-138: the delta round adds no suite run of its own.
         self.assertIn("No suite run here: `run-check --stamp` tests the final tree", self.sec)
