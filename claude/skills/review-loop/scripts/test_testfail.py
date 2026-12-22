@@ -87,6 +87,25 @@ class Base(unittest.TestCase):
         self.assertIsNotNone(m, f"no verdict line\nstdout: {r.stdout}\nstderr: {r.stderr}")
         return m.group(1)
 
+    def count_runs(self):
+        """Use a check that counts its runs, read with runs()."""
+        self.counter = os.path.join(self._tmp.name, "runs")
+        script = os.path.join(self._tmp.name, "check.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("import subprocess, sys\n"
+                    f"open({self.counter!r}, 'a').write('x\\n')\n"
+                    "sys.exit(subprocess.call([sys.executable, '-B', '-m', 'unittest', '-q']))\n")
+        self.commit_base(".nousfx/project.toml", f"[check]\ncommand = '\"{sys.executable}\" \"{script}\"'\ntimeout = 60\n")
+
+    def runs(self):
+        """Check runs since the last call."""
+        if not os.path.exists(self.counter):
+            return 0
+        with open(self.counter, encoding="utf-8") as f:
+            n = len(f.read().splitlines())
+        os.remove(self.counter)
+        return n
+
 
 class Verdicts(Base):
     def test_a_fix_with_a_covering_test_prints_yes_and_names_the_failing_test(self):
@@ -328,7 +347,7 @@ class RunningMarker(Base):
         held = []
 
         @contextlib.contextmanager
-        def slot_free_after_a_wait():
+        def slot_free_after_a_wait(_limit):
             time.sleep(0.5)
             held.append(time.time())
             yield
@@ -366,7 +385,7 @@ class RunningMarker(Base):
         module, gate = self.in_process()
 
         @contextlib.contextmanager
-        def slot_free_after_an_edit():
+        def slot_free_after_an_edit(_limit):
             self.write("calc.py", FIXED + "# edited while queued\n")
             yield
 
@@ -950,7 +969,7 @@ class CommentsOnly(Base):
         self.assertRanAsToday(run_script([script, "run", "--base", self.base], cwd=self.repo))
 
     def test_fm1_a_verify_that_crashes_runs_as_today(self):
-        script = self.checkout_with("def differences(root, base):\n    raise RuntimeError('boom')\n")
+        script = self.checkout_with("def differences(root, base, only):\n    raise RuntimeError('boom')\n")
         self.comment_only()
         r = run_script([script, "run", "--base", self.base], cwd=self.repo)
         self.assertRanAsToday(r)
@@ -965,22 +984,7 @@ class StampReuse(Base):
 
     def setUp(self):
         super().setUp()
-        self.counter = os.path.join(self._tmp.name, "runs")
-        script = os.path.join(self._tmp.name, "check.py")
-        with open(script, "w", encoding="utf-8") as f:
-            f.write("import subprocess, sys\n"
-                    f"open({self.counter!r}, 'a').write('x\\n')\n"
-                    "sys.exit(subprocess.call([sys.executable, '-B', '-m', 'unittest', '-q']))\n")
-        self.commit_base(".nousfx/project.toml", f"[check]\ncommand = '\"{sys.executable}\" \"{script}\"'\ntimeout = 60\n")
-
-    def runs(self):
-        """Check runs since the last call."""
-        if not os.path.exists(self.counter):
-            return 0
-        with open(self.counter, encoding="utf-8") as f:
-            n = len(f.read().splitlines())
-        os.remove(self.counter)
-        return n
+        self.count_runs()
 
     def stamp(self):
         r = run_script([GATE, "run-check", "--stamp"], cwd=self.repo)
@@ -1076,6 +1080,230 @@ class StampReuse(Base):
         with open(os.path.join(self.repo, ".git", "claude-review-check-pass"), "w", encoding="utf-8") as f:
             json.dump(fields, f)
         self.assertRanBothHalves(self.run_base())
+
+
+KEEP_ALL_BUT_VIA = "def refused(path):\n    return path == '.via' or path.startswith('.via/')\n"
+KEEP_LOOSENED = "def refused(path):\n    return path.startswith('.via/')\n"  # NFX-236: lets `.via` itself through
+KEEP_TOO_NARROW = "def refused(path):\n    return path == '.via'\n"
+KEEP_TEST = ("import unittest\nimport keep\n\n\nclass T(unittest.TestCase):\n"
+             "    def test_a_run_folder_is_refused(self):\n        self.assertTrue(keep.refused('.via/runs'))\n")
+KEEP_ITSELF = "\n    def test_via_itself_is_refused(self):\n        self.assertTrue(keep.refused('.via'))\n"
+DELTA = re.compile(r"^Delta-Tests: (\S+) ([0-9a-f]{40}) base:([0-9a-f]{40})(?: \((.*)\))?$", re.M)
+
+
+class Delta(Base):
+    """NFX-242: `delta` compares the working tree (tree2) with a snapshot tree (tree1), not a commit."""
+
+    def setUp(self):
+        super().setUp()
+        self.count_runs()
+        self.write("keep.py", KEEP_ALL_BUT_VIA)
+        self.write("test_keep.py", KEEP_TEST)
+        self.tree1 = self.snapshot()
+
+    def snapshot(self):
+        """The tree SKILL.md's Delta round, step 1, writes: from a temporary index, so tree1 is in no commit."""
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(self._tmp.name, "snapshot-index")}
+        for args in (["read-tree", "HEAD"], ["add", "-A"], ["write-tree"]):
+            out = subprocess.run(["git", *args], cwd=self.repo, env=env, check=True, capture_output=True, text=True)
+        return out.stdout.strip()
+
+    def delta(self, env=None):
+        return self.tf("delta", "--tree1", self.tree1, env=env)
+
+    def parts(self, r):
+        m = DELTA.search(r.stdout)
+        self.assertIsNotNone(m, f"no delta line\nstdout: {r.stdout}\nstderr: {r.stderr}")
+        return m.groups()
+
+    def test_a_loosened_check_with_no_new_test_reports_no_failing_test(self):
+        self.write("keep.py", KEEP_LOOSENED)
+        r = self.delta()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.parts(r), ("no", self.snapshot(), self.tree1, "no failing test: no test file changed"))
+        self.assertEqual(self.runs(), 0)
+
+    def test_a_loosened_check_whose_new_test_passes_on_tree1_reports_no_failing_test(self):
+        self.write("keep.py", KEEP_LOOSENED)
+        self.write("test_truth.py", UNRELATED_MORE)
+        r = self.delta()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.parts(r)[0::3], ("no", "no failing test: the changed tests pass on tree1 too"))
+
+    def test_a_check_fix_with_a_test_that_fails_on_tree1_passes_and_names_it(self):
+        self.write("keep.py", KEEP_LOOSENED)
+        self.tree1 = self.snapshot()
+        self.write("keep.py", KEEP_ALL_BUT_VIA)
+        self.write("test_keep.py", KEEP_TEST + KEEP_ITSELF)
+        r = self.delta()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.parts(r)[0], "yes")
+        self.assertIn("failing: test_via_itself_is_refused", r.stdout)
+
+    def test_a_yes_says_it_does_not_show_the_nearest_case(self):
+        self.write("keep.py", "def refused(path):\n    return False\n")
+        self.tree1 = self.snapshot()
+        self.write("keep.py", KEEP_LOOSENED)
+        self.write("test_keep.py", KEEP_TEST + "\n    def test_a_file_in_it_is_refused(self):\n"
+                                               "        self.assertTrue(keep.refused('.via/x'))\n")
+        r = self.delta()
+        self.assertEqual((r.returncode, self.parts(r)[0]), (0, "yes"), r.stdout + r.stderr)
+        self.assertIn("not shown: a test of the nearest case a check must still refuse or keep", r.stdout)
+
+    def test_a_yes_over_two_fixes_lists_both_files_and_says_it_is_one_verdict(self):
+        self.write("keep.py", KEEP_LOOSENED)
+        self.write("other.py", "x = 1\n")
+        self.tree1 = self.snapshot()
+        self.write("keep.py", KEEP_ALL_BUT_VIA)
+        self.write("test_keep.py", KEEP_TEST + KEEP_ITSELF)
+        self.write("other.py", "x = 2\n")
+        r = self.delta()
+        self.assertEqual((r.returncode, self.parts(r)[0]), (0, "yes"), r.stdout + r.stderr)
+        self.assertIn("one verdict for every fix in: keep.py, other.py", r.stdout)
+
+    def test_a_test_no_glob_matches_gets_the_config_hint(self):
+        self.write("keep.py", KEEP_LOOSENED)
+        self.write("keep_check.py", KEEP_TEST)
+        r = self.delta()
+        self.assertEqual((r.returncode, self.parts(r)[0]), (1, "no"), r.stdout + r.stderr)
+        self.assertIn("list them in [check] tests", r.stdout)
+
+    def test_a_force_staged_ignored_file_that_tree1_cannot_hold_is_not_a_change(self):
+        self.commit_base(".gitignore", "local.py\n")
+        self.write("local.py", "x = 1\n")
+        self.git("add", "-f", "local.py")
+        self.tree1 = self.snapshot()
+        self.write("README.md", "changed\n")
+        r = self.delta()
+        self.assertEqual((r.returncode, self.parts(r)[0]), (0, "n/a"), r.stdout + r.stderr)
+        self.assertIn("not compared, since the snapshot trees cannot hold it: local.py", r.stdout)
+
+    def test_a_file_the_branch_untracks_and_ignores_is_not_a_change(self):
+        self.commit_base("local.py", "x = 1\n")
+        self.write(".gitignore", "local.py\n")
+        self.git("rm", "-q", "--cached", "local.py")
+        self.tree1 = self.snapshot()
+        self.write("README.md", "changed\n")
+        r = self.delta()
+        self.assertEqual((r.returncode, self.parts(r)[0]), (0, "n/a"), r.stdout + r.stderr)
+        self.assertNotIn("not compared", r.stdout)
+
+    def test_a_deleted_file_and_a_staged_new_file_still_count_as_changes(self):
+        def delete():
+            os.remove(os.path.join(self.repo, "other.py"))
+
+        def stage_new():
+            self.write("new.py", "x = 1\n")
+            self.git("add", "new.py")
+
+        self.write("other.py", "x = 1\n")
+        for change in (delete, stage_new):
+            with self.subTest(change=change.__name__):
+                self.tree1 = self.snapshot()
+                change()
+                r = self.delta()
+                self.assertEqual((r.returncode, self.parts(r)[0]), (1, "no"), r.stdout + r.stderr)
+
+    def test_a_force_staged_ignored_file_is_there_in_both_halves(self):
+        self.commit_base(".gitignore", "local.py\n")
+        self.write("local.py", "x = 1\n")
+        self.git("add", "-f", "local.py")
+        self.write("test_keep.py", "import local\n" + KEEP_TEST)
+        self.tree1 = self.snapshot()
+        self.write("keep.py", KEEP_ALL_BUT_VIA + "\n\ndef unused():\n    return 1\n")
+        self.write("test_keep.py", "import local\n" + KEEP_TEST + KEEP_ITSELF)
+        r = self.delta()
+        self.assertEqual((r.returncode, self.parts(r)[0]), (1, "no"), r.stdout + r.stderr)
+
+    def test_a_check_fix_that_breaks_another_case_is_not_a_pass(self):
+        self.write("keep.py", KEEP_TOO_NARROW)
+        self.write("test_keep.py", KEEP_TEST + KEEP_ITSELF)
+        r = self.delta()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.parts(r)[0], "baseline-fail")
+
+    def test_fm2_a_docs_only_delta_skips_the_test_requirement(self):
+        self.write("README.md", "changed\n")
+        r = self.delta()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.parts(r)[0], "n/a")
+        self.assertEqual(self.runs(), 0)
+
+    def test_a_tests_only_or_comments_only_delta_needs_no_test(self):
+        for rel, text in (("test_keep.py", KEEP_TEST + KEEP_ITSELF), ("keep.py", "# why\n" + KEEP_ALL_BUT_VIA)):
+            with self.subTest(changed=rel):
+                self.tree1 = self.snapshot()
+                self.write(rel, text)
+                r = self.delta()
+                self.assertEqual((r.returncode, self.parts(r)[0]), (0, "n/a"), r.stdout + r.stderr)
+
+    def test_a_comments_only_fix_needs_no_test_when_docs_or_tests_changed_too(self):
+        for rel, text in (("README.md", "changed\n"), ("test_keep.py", KEEP_TEST + KEEP_ITSELF)):
+            with self.subTest(also_changed=rel):
+                self.write("keep.py", KEEP_ALL_BUT_VIA)
+                self.tree1 = self.snapshot()
+                self.write("keep.py", "# why\n" + KEEP_ALL_BUT_VIA)
+                self.write(rel, text)
+                r = self.delta()
+                self.assertEqual((r.returncode, self.parts(r)[0]), (0, "n/a"), r.stdout + r.stderr)
+                self.assertIn("comments only", r.stdout)
+
+    def test_a_code_change_beside_a_comment_change_still_needs_a_test(self):
+        self.write("other.py", "x = 1\n")
+        self.tree1 = self.snapshot()
+        self.write("other.py", "# why\nx = 1\n")
+        self.write("keep.py", KEEP_LOOSENED)
+        r = self.delta()
+        self.assertEqual((r.returncode, self.parts(r)[0]), (1, "no"), r.stdout + r.stderr)
+
+    def test_a_delta_names_every_failing_test_however_many(self):
+        self.write("keep.py", KEEP_LOOSENED)
+        self.tree1 = self.snapshot()
+        self.write("keep.py", KEEP_ALL_BUT_VIA)
+        self.write("test_keep.py", KEEP_TEST + "".join(KEEP_ITSELF.replace("itself", f"itself_{i:02}") for i in range(25)))
+        r = self.delta()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("  failing: test_via_itself_"), 25)
+
+    def test_fm1_a_slow_check_times_out_with_a_clear_message(self):
+        self.commit_base(".nousfx/project.toml", '[check]\ncommand = "sleep 30"\ntimeout = 1\n')
+        self.tree1 = self.snapshot()
+        self.write("keep.py", KEEP_LOOSENED)
+        self.write("test_keep.py", KEEP_TEST + KEEP_ITSELF)
+        r = self.delta()
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("did not finish within 1 seconds", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "no suite slot limit without flock")
+    def test_fm1_a_busy_suite_slot_times_out_with_a_clear_message(self):
+        import suite_slot
+        self.commit_base(".nousfx/project.toml", f'[check]\ncommand = "{CHECK}"\ntimeout = 1\n')
+        self.tree1 = self.snapshot()
+        self.write("keep.py", KEEP_LOOSENED)
+        self.write("test_keep.py", KEEP_TEST + KEEP_ITSELF)
+        slots = os.path.join(self._tmp.name, "slots")
+        os.makedirs(slots)
+        fd, _, _ = suite_slot.try_slot(slots, 1)
+        self.addCleanup(suite_slot.release, fd)
+        env = {k: v for k, v in os.environ.items() if k != suite_slot.ENV_HELD}
+        r = self.delta(env={**env, suite_slot.ENV_DIR: slots, suite_slot.ENV_SLOTS: "1"})
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("no suite slot came free within 1 seconds", r.stderr)
+
+    def test_a_delta_run_leaves_the_stamp_of_the_whole_diff_alone(self):
+        self.fix()
+        self.assertEqual(self.run_base().returncode, 0)
+        before = self.tf("attest", "--base", self.base)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertEqual(self.parts(self.delta())[0], "yes")
+        self.assertEqual(self.tf("attest", "--base", self.base).stdout, before.stdout)
+
+    def test_a_tree1_that_is_not_a_tree_is_a_refusal(self):
+        for self.tree1 in ("0" * 40, "", self.git("rev-parse", "HEAD:calc.py")):
+            with self.subTest(tree1=self.tree1):
+                r = self.delta()
+                self.assertEqual((r.returncode, r.stdout), (2, ""))
+                self.assertIn("cannot find tree1", r.stderr)
 
 
 class GateLookup(GateLookupCases, unittest.TestCase):

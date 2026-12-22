@@ -1,4 +1,4 @@
-Read this after Step 0 and in Record the review (NFX-190). It shows whether the tests in the diff fail without the change.
+Read this after Step 0, before the delta round and in Record the review (NFX-190). It shows whether the tests in the diff fail without the change.
 
 ## After Step 0, before round 1
 Run `python3 -B <this skill's folder>/scripts/testfail.py run --base <base hash>` (`python` on Windows) and show the verdict line. It copies the working tree to a temporary clone, runs the project's check there with the change, then with the production files restored to the base. With a `run-check --stamp` pass for the same tree, branch and check, the restored run goes first and a pass there is `no` after one run; a failure still runs the with-change half. The `with change:` line says which happened (NFX-209). The real tree is never touched. When other sessions already run N full suites, it prints `waiting for a suite slot (k of N busy)` to stderr and waits: that is not a hang, so do not kill it (NFX-217).
@@ -15,6 +15,23 @@ Run `python3 -B <this skill's folder>/scripts/testfail.py run --base <base hash>
 - Exit 2 (timeout, detached HEAD, no `[check]` command) is not a verdict: report why it stopped. A timeout is never a pass.
 - Give the reviewer the verdict line as evidence. The reviewer still judges test names, duplicated cases and tests that assert implementation details; pass/fail evidence comes from the script.
 - Test files and the failure-line pattern come from `[check]` in `.nousfx/project.toml` (`tests = [...]`, `failure_pattern = "..."`); the default is `test_*`, `*_test.*`, a `tests/` folder, and the Gradle layout: a `src/test*/`, `src/androidTest*/` (variants like `testDebug` included) or `src/*Test/` source set, or with no `src/<set>` a `*Test.*` or `*Tests.*` name (`src/main/`, `src/*Main/` and `src/testFixtures/` stay production). The name rule holds in any language, so a production file named like `SpeedTest.tsx` counts as a test: such a repo sets `tests`. An added file that only tests name counts as a helper: testfail names it and says to list it in `tests`. Any other added file counts as production.
+
+## Before the delta round
+Only when the delta round will run (NFX-242). Once `<tree2>` is written and before the reviewer call, run `python3 -B <this skill's folder>/scripts/testfail.py delta --tree1 <tree1>` (`python` on Windows), and show its `Delta-Tests:` line. The base is `<tree1>`, the head is the working tree, which must still be `<tree2>`. It leaves the stamp of the whole diff alone. The line is for you and the reviewer, not the PR body.
+
+A fix to a check (a hook, a gate, a refuse or keep rule) needs two things. You decide which fixes are check fixes; when unsure, it is one.
+1. A test that fails on `<tree1>`: the line below shows it.
+2. A test of the nearest case the check must still refuse or keep, for a folder rule the folder itself. It may pass on `<tree1>`, so the script cannot see it, and a `yes` says so: name the case and its test in the conversation, and give both to the reviewer. The first test alone is not enough: on NFX-236 the delta is a `yes`, from a test of `.via/runs/...`, while `.via` itself got through.
+
+| Line | What you do |
+|---|---|
+| `yes` | one verdict covers the whole delta, so match each check fix to a `failing:` line that tests it. A check fix with none, or with no nearest-case test, counts as `no` |
+| `no` (no failing test) | for a check fix: add the test, run `tier.py`, write `<tree2>` again and run this once more. Still `no`: revert the fix as Delta round says for a bad one. When a test did change and the line says none did, no glob matched it: that is not a verdict, so report the `[check] tests` hint and never revert for it. For any other fix: go on, and give the reviewer the line |
+| `build`, `baseline-fail` | handle it as in the table above; neither shows that a test fails, so for a check fix it counts as `no` unless the clone only lacks setup |
+| `n/a` | docs, tests or comments only: no test is needed. A rule written in Markdown is docs |
+| exit 2 | each half stops at the `[check] timeout`, and so does the wait for a suite slot. Run it once more. If it stops again, tell the reviewer and the final report "delta test check did not run: <reason>" and go on: never skip the delta round |
+
+Do it all before the reviewer call: after the delta round only reverts are allowed.
 
 ## In Record the review
 Run `testfail.py attest --base <base hash>` twice: before the delta round, while a `no` can still be fixed, and after `run-check --stamp` (and `prove.py attest`), for the PR body. Each time, only if it refuses (exit 2: the tree changed since the last run), run `testfail.py run --base <base hash>` on the current tree, then `attest` again. Put its `Tests-Fail-Without:` line in the PR body next to `AC-Proof:`. A final verdict of `no` with no stated reason is an open `med` finding. Any edit after the run needs a new run. Start `testfail.py run` after your last planned edit; while it runs, the `testfail-running.py` hook warns on Edit and Write, and an edit during the first half stops the run before the second.

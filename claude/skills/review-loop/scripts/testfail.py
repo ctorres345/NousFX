@@ -5,6 +5,7 @@ Python 3.11+, standard library only; runs the same on macOS and Windows.
 
     python3 -B testfail.py run [--base HASH]
     python3 -B testfail.py attest [--base HASH]
+    python3 -B testfail.py delta --tree1 TREE
 
 `run` splits the diff against the base (default: the merge base review-loop uses) into test files and production files,
 copies the working tree into a temporary git clone outside the repo, and runs the project's check command there twice:
@@ -42,6 +43,10 @@ A finished run writes a signed stamp in the git dir (claude-testfail-pass) bindi
 config. `attest` never runs anything: it prints the same line, with run's exit code, for a stamp that matches the
 current tree, else exits 2.
 Both clone runs hold one machine-wide suite slot, taken after the clone (NFX-217; rules in suite_slot.py).
+`delta` (NFX-242) is `run` for review-loop's delta round: the base is the snapshot tree the last reviewer saw, the head
+is the working tree. It prints `Delta-Tests: <verdict> <tree> base:<tree1>`, with two differences: a production change
+with no changed test file is `no` (nothing runs), and the wait for a suite slot is limited to the check's timeout. It
+neither writes nor removes the stamp, which belongs to the whole diff.
 The gate is the one --mark runs, never a project's own .claude/hooks or .gemini/... copy (NFX-214, NFX-316; gate_paths).
 The real working tree and index are never written; a run that finds the tree changed refuses. Same trust limits as
 prove.py: see docs/review-gate.md.
@@ -64,6 +69,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIND = "testfail"
+LABEL = "Tests-Fail-Without"
+DELTA_LABEL = "Delta-Tests"
+NEAREST_CASE = "not shown: a test of the nearest case a check must still refuse or keep (references/testfail.md)"
+COMMENTS_ONLY = "comments only"
+NO_TEST_CHANGED = "no failing test: no test file changed"
 MAX_NAMED = 20
 TAIL_LINES = 20
 RESTORE_BATCH = 100  # paths per git command, so the command line stays short on Windows
@@ -258,23 +268,41 @@ def load_tier():
     return tier
 
 
-def comments_only(s):
-    """True when comment_check.py verify finds no difference since the base and leaves no file to the suite (NFX-251).
+@contextlib.contextmanager
+def index_of_tree(s):
+    """GIT_INDEX_FILE set to a temporary index that holds s.tree, for comment_check.py's own git calls: with it a file
+    that is untracked in the real index compares with the base instead of counting as added. main() has already dropped
+    any inherited GIT_INDEX_FILE."""
+    with tempfile.TemporaryDirectory(prefix="testfail-index-") as folder:
+        index = os.path.join(folder, "index")
+        git(["read-tree", s.tree], s.top, {"GIT_INDEX_FILE": index})
+        os.environ["GIT_INDEX_FILE"] = index
+        try:
+            yield
+        finally:
+            del os.environ["GIT_INDEX_FILE"]
+
+
+def comments_only(s, only=None):
+    """True when comment_check.py verify finds no difference since the base and leaves no file to the suite (NFX-251),
+    in the whole change or in the paths `only`.
     Loaded by path, never from sys.path. Missing or crashing: a note, and False, so the check runs."""
     try:
         spec = importlib.util.spec_from_file_location("comment_check_for_testfail",
                                                       os.path.join(HERE, "comment_check.py"))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        found, unchecked = module.differences(s.top, s.base)
+        with index_of_tree(s):
+            found, unchecked = module.differences(s.top, s.base, only)
     except Exception as e:
         print(f"note: running the check: comment_check.py verify did not finish ({e})", file=sys.stderr)
         return False
     return not found and not unchecked
 
 
-def suite_slot_hold():
-    """The machine-wide suite slot (NFX-217), or no limit with a note when suite_slot.py is not next to this file."""
+def suite_slot_hold(limit=None):
+    """The machine-wide suite slot (NFX-217), or no limit with a note when suite_slot.py is not next to this file.
+    `limit` is the longest wait for one, in seconds."""
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
     try:
@@ -282,7 +310,7 @@ def suite_slot_hold():
     except Exception as e:
         print(f"note: no suite slot limit: cannot load suite_slot.py next to testfail.py ({e})", file=sys.stderr)
         return contextlib.nullcontext()
-    return suite_slot.hold()
+    return suite_slot.hold(limit=limit)
 
 
 def git(args, cwd, extra=None, ok=(0,)):
@@ -347,14 +375,30 @@ def is_test(path, globs):
             or is_jvm_test(parts))
 
 
-def split(tier, top, base, globs):
+def snapshot_tree(top):
+    """The working tree hashed as review-loop writes its snapshots: from HEAD, not from the real index as the gate does.
+    The two differ for a file that is ignored and staged, or ignored and untracked by the branch. A delta compares this
+    one with tree1, so its files are those of the reviewer's `git diff <tree1> <tree2>`."""
+    with tempfile.TemporaryDirectory(prefix="testfail-index-") as folder:
+        env = {"GIT_INDEX_FILE": os.path.join(folder, "index")}
+        git(["read-tree", "HEAD"], top, env)
+        git(["add", "-A"], top, env)
+        return git(["write-tree"], top, env).strip()
+
+
+def not_compared(s, snapshot):
+    """A note for each file only the gate's tree holds: a delta says nothing about it."""
+    names = paths_z(git(["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=A", "-z", snapshot, s.tree], s.top))
+    return [f"not compared, since the snapshot trees cannot hold it: {n}" for n in names]
+
+
+def split(tier, top, base, tree, globs):
     """(tests, production, restore). tests: changed test files that still exist. production: changed code files
     (docs and generated files are neither); they decide n/a. restore: every changed file that is not a test, docs and
     generated files included, so the second run is exactly the base plus the changed tests. Changed means different
-    from the base in the working tree, untracked files included."""
-    files = set(paths_z(git(["diff", "--name-only", "--no-renames", "-z", base, "--"], top)))
-    files |= set(paths_z(git(["ls-files", "--others", "--exclude-standard", "-z"], top)))
-    files = sorted(files)
+    between the base and `tree`, the working tree's hash. Never read from the index: review-loop does not commit, so a
+    file new on the branch is untracked, also when a delta's base already holds it unchanged."""
+    files = sorted(paths_z(git(["diff-tree", "-r", "--name-only", "--no-renames", "-z", base, tree], top)))
     test_like = {p for p in files if is_test(p, globs) and not tier.is_doc(p) and not tier.is_ignored(p)}
     tests = [p for p in files if p in test_like and os.path.lexists(os.path.join(top, p))]
     production = [p for p in files if p not in test_like and not tier.is_doc(p) and not tier.is_ignored(p)]
@@ -365,8 +409,23 @@ def split(tier, top, base, globs):
 Setup = collections.namedtuple("Setup", "top check globs pattern base branch tree fields")
 
 
-def setup(gate, base):
-    """What run and attest share. `fields` are the stamp fields both must agree on."""
+def resolve_base(tier, top, base):
+    try:
+        return git(["rev-parse", "--verify", "--quiet", f"{base or tier.merge_base(top)}^{{commit}}"], top).strip()
+    except Exception:  # a Refused from git too: the hint below is the useful part
+        raise Refused(f"cannot find the base commit {base or '(merge base)'}; pass --base <hash>") from None
+
+
+def resolve_tree1(tree1, top):
+    try:
+        return git(["rev-parse", "--verify", "--quiet", f"{tree1}^{{tree}}"], top).strip()
+    except Refused:
+        raise Refused(f"cannot find tree1 {tree1!r}; pass the hash `git write-tree` printed for the snapshot") from None
+
+
+def setup(gate, base, tree1=None):
+    """What run, attest and delta share. `fields` are the stamp fields run and attest must agree on. The base is a
+    commit, or for delta the tree `tree1`."""
     tier = load_tier()
     with refusing("cannot read the repo here"):
         top = git(["rev-parse", "--show-toplevel"], os.getcwd()).strip()
@@ -375,10 +434,7 @@ def setup(gate, base):
     if not check:
         raise Refused(f"no [check] command in {gate.CHECK_FILE}; the test-fail check runs the project's check")
     globs, pattern = read_config(gate, top, check)
-    try:
-        base = git(["rev-parse", "--verify", "--quiet", f"{base or tier.merge_base(top)}^{{commit}}"], top).strip()
-    except Exception:  # a Refused from git too: the hint below is the useful part
-        raise Refused(f"cannot find the base commit {base or '(merge base)'}; pass --base <hash>") from None
+    base = resolve_tree1(tree1, top) if tree1 is not None else resolve_base(tier, top, base)
     with refusing("cannot read the repo here"):
         branch = gate.current_branch(top)
         if branch == "HEAD":
@@ -483,7 +539,7 @@ def verdict_from_logs(s, added, log1, log2):
     passing, restored = read_log(log1), read_log(log2)
     tests = new_in(failing_names(restored, s.pattern, limit=None), failing_names(passing, s.pattern, limit=None))
     production, helpers = import_causes(s, added, passing, restored)
-    named = ([f"import {p}" for p in production] + tests)[:MAX_NAMED]
+    named = [f"import {p}" for p in production] + tests
     notes = [f"added helper {p} could not be imported: it is not a test file, so the restored run removed it. "
              f"List it in [check] tests of .nousfx/project.toml (or name it like a test)" for p in helpers]
     if not named:
@@ -521,7 +577,7 @@ def reset_clone(copy, tree, quiet):
     git(["read-tree", "--reset", "-u", tree], copy, quiet)
 
 
-def run_in_copy(gate, s, restore):
+def run_in_copy(gate, s, restore, slot_limit=None):
     """(verdict, named, log tail, notes, source) from the runs in a temporary clone, which is always removed.
     A matching run-check stamp (NFX-209) puts the restored run first. When it passes, the verdict is `no` and the
     with-change run is skipped: source is "stamp". When it fails, the with-change run still runs, after it (source
@@ -540,7 +596,7 @@ def run_in_copy(gate, s, restore):
         git(["clone", "-q", "--shared", "--no-checkout", s.top, copy], scratch, quiet)
         git(["checkout", "-q", "-B", s.branch, head], copy, quiet)
         git(["read-tree", "--reset", "-u", s.tree], copy, quiet)
-        slot.enter_context(suite_slot_hold())  # one slot for both runs, so a verdict never queues twice
+        slot.enter_context(suite_slot_hold(slot_limit))  # one slot for both runs, so a verdict never queues twice
         write_marker(gate, s)  # NFX-271: time queued for the slot is not run time, so expires starts again
         refuse_if_tree_changed(gate, s)
         stamped = check_stamp(gate, s)
@@ -615,20 +671,64 @@ def remove_marker(gate, top):
                 gate.remove_stamp(top, RUNNING_MARKER)
 
 
-def line(verdict, tree, base, why=""):
-    return f"Tests-Fail-Without: {verdict} {tree} base:{base}" + (f" ({why})" if why else "")
+def line(verdict, tree, base, why="", label=LABEL):
+    return f"{label}: {verdict} {tree} base:{base}" + (f" ({why})" if why else "")
 
 
-def report(verdict, tree, base, named, notes, why="", source=""):
-    """What run and attest both print: the verdict line, then the failing names, the notes (NFX-222) and where the
+def report(verdict, tree, base, named, notes, why="", source="", label=LABEL):
+    """What run, attest and delta print: the verdict line, then the failing names, the notes (NFX-222) and where the
     with-change pass came from (NFX-209)."""
-    print(line(verdict, tree, base, why))
+    print(line(verdict, tree, base, why, label))
     for name in named:
         print(f"  failing: {name}")
     for note in notes:
         print(f"  {note}")
     if source:
         print(f"  with change: {source}")
+
+
+Result = collections.namedtuple("Result", "verdict named detail notes why source production")
+
+
+def judge(gate, tier, s, delta=False):
+    """The verdict for the change since s.base, with the running marker up while it works. In a delta, a production
+    change with no changed test file is `no`, docs and tests beside a comments-only change do not count, every failing
+    test is named (each check fix is matched to one), and the wait for a suite slot is limited."""
+    write_marker(gate, s)
+    try:
+        snapshot = snapshot_tree(s.top) if delta else s.tree
+        tests, production, restore = split(tier, s.top, s.base, snapshot, s.globs)
+        verdict, named, detail, notes, why, source = "n/a", [], "", [], "", ""
+        if production and (tests or delta) and comments_only(s, production if delta else None):
+            why = COMMENTS_ONLY
+        elif tests and production:
+            with refusing("the test-fail run stopped; nothing was recorded"):
+                verdict, named, detail, notes, used = run_in_copy(gate, s, restore,
+                                                                  s.check["timeout"] if delta else None)
+            source = "" if verdict == "baseline-fail" else WITH_CHANGE_SOURCE[used]
+            if delta and verdict == "no":
+                why = "no failing test: the changed tests pass on tree1 too"
+        elif production and delta:
+            verdict, why = "no", NO_TEST_CHANGED
+        if delta:
+            notes = notes + not_compared(s, snapshot)
+        refuse_if_tree_changed(gate, s)
+    finally:
+        remove_marker(gate, s.top)
+    return Result(verdict, named if delta else named[:MAX_NAMED], detail, notes, why, source, production)
+
+
+def explain(r):
+    """The lines under a report that say why nothing ran, then the log tail on stderr."""
+    if r.why == COMMENTS_ONLY:
+        print("  comment_check.py verify: only comments changed, so no run")
+    elif r.why == NO_TEST_CHANGED or (r.verdict == "n/a" and r.production):
+        print("  production files changed, but no changed file matched a test glob; if the tests are named another "
+              "way, list them in [check] tests = [...]")
+    elif r.verdict == "n/a":
+        print("  no production file changed")
+    if r.detail:
+        print(r.detail.rstrip(), file=sys.stderr)
 
 
 def run(args):
@@ -638,35 +738,25 @@ def run(args):
     tier, s = setup(gate, args.base)
     with refusing("cannot read the stamp key"):
         key = gate.stamp_key(s.top)
-    write_marker(gate, s)
-    try:
-        tests, production, restore = split(tier, s.top, s.base, s.globs)
-        why, source = "", ""
-        if tests and production and comments_only(s):
-            verdict, named, detail, notes, why = "n/a", [], "", [], "comments only"
-        elif tests and production:
-            with refusing("the test-fail run stopped; nothing was recorded"):
-                verdict, named, detail, notes, used = run_in_copy(gate, s, restore)
-            source = "" if verdict == "baseline-fail" else WITH_CHANGE_SOURCE[used]
-        else:
-            verdict, named, detail, notes = "n/a", [], "", []
-        refuse_if_tree_changed(gate, s)
-    finally:
-        remove_marker(gate, s.top)
+    r = judge(gate, tier, s)
     with refusing("cannot write the test-fail stamp"):
-        gate.write_stamp(s.top, {**s.fields, "verdict": verdict, "why": why, "named": named, "notes": notes,
-                                 "with_change": source, "exit": 0, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}, key, gate.TESTFAIL_STAMP_FILE)
-    report(verdict, s.tree, s.base, named, notes, why, source)
-    if why:
-        print("  comment_check.py verify: only comments changed, so no run")
-    elif verdict == "n/a" and production:
-        print("  production files changed, but no changed file matched a test glob; if the tests are named another "
-              "way, list them in [check] tests = [...]")
-    elif verdict == "n/a":
-        print("  no production file changed")
-    if detail:
-        print(detail.rstrip(), file=sys.stderr)
-    return VERDICT_EXIT[verdict]
+        gate.write_stamp(s.top, {**s.fields, "verdict": r.verdict, "why": r.why, "named": r.named, "notes": r.notes,
+                                 "with_change": r.source, "exit": 0, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}, key, gate.TESTFAIL_STAMP_FILE)
+    report(r.verdict, s.tree, s.base, r.named, r.notes, r.why, r.source)
+    explain(r)
+    return VERDICT_EXIT[r.verdict]
+
+
+def delta(args):
+    gate = load_gate()
+    tier, s = setup(gate, None, tree1=args.tree1)
+    r = judge(gate, tier, s, delta=True)
+    report(r.verdict, s.tree, s.base, r.named, r.notes, r.why, r.source, DELTA_LABEL)
+    if r.verdict == "yes":
+        print(f"  one verdict for every fix in: {', '.join(r.production)}")
+        print(f"  {NEAREST_CASE}")
+    explain(r)
+    return VERDICT_EXIT[r.verdict]
 
 
 def attest(args):
@@ -688,6 +778,9 @@ def main(argv=None):
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--base", help="base commit (default: the merge base with the default branch)")
         p.set_defaults(fn=fn)
+    p = sub.add_parser("delta", help="run for the delta round: compare the working tree with a snapshot tree")
+    p.add_argument("--tree1", required=True, help="the snapshot tree the last reviewer saw")
+    p.set_defaults(fn=delta)
     args = parser.parse_args(argv)
     for name in GIT_ENV_VARS:  # the gate's helpers read os.environ too: all git calls find the repo from the folder
         os.environ.pop(name, None)
