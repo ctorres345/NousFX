@@ -21,7 +21,8 @@ Rules this file keeps:
     project I opened is never the one that runs.
 
 Arguments (sync writes them into the hook command): --repo DIR --tools claude[,agy] [--format claude|agy].
-Test seams: --home, --state-home (passed on to sync) and --platform posix|windows.
+Test seams: --home, --state-home (passed on to sync), --platform posix|windows and --budget SECONDS, so a loaded
+machine cannot fail a test. Sync never writes --budget into the hook command: a real session keeps the 2 seconds.
 """
 import argparse
 import json
@@ -31,7 +32,7 @@ import sys
 import time
 
 BUDGET = 2.0  # seconds for the whole hook
-GIT_WAIT = 0.6  # most the "how far behind" question may take
+GIT_BUDGET_SHARE = 0.3
 FETCH_EVERY = 600  # seconds between background fetches
 
 
@@ -81,7 +82,7 @@ def clone_position(args, deadline):
     """"main" when the clone is on main, or detached at origin/main; a label ("branch x" or "detached at abc1234")
     for anywhere else; None when git cannot say."""
     def git(*cmd):
-        left = min(GIT_WAIT, deadline - time.monotonic())
+        left = min(args.budget * GIT_BUDGET_SHARE, deadline - time.monotonic())
         r = run(["git", *cmd], args.repo, left) if left > 0 else None
         return r.stdout.strip() if r is not None and r.returncode == 0 else None
 
@@ -98,7 +99,7 @@ def clone_position(args, deadline):
 
 
 def commits_behind(args, deadline):
-    left = min(GIT_WAIT, deadline - time.monotonic())
+    left = min(args.budget * GIT_BUDGET_SHARE, deadline - time.monotonic())
     r = run(["git", "rev-list", "--count", "HEAD..origin/main"], args.repo, left) if left > 0 else None
     if r is None or r.returncode != 0:
         return 0
@@ -189,6 +190,7 @@ def main(argv=None):
     ap.add_argument("--home")
     ap.add_argument("--state-home")
     ap.add_argument("--platform", choices=("posix", "windows"))
+    ap.add_argument("--budget", type=float, default=BUDGET)
     args, _ = ap.parse_known_args(argv)
     if not os.path.isfile(os.path.join(args.repo, "scripts", "nousfx_sync.py")):
         return 0  # no clone on this machine: nothing to compare
@@ -196,7 +198,7 @@ def main(argv=None):
     # the project I opened. Standing in the clone makes that folder one of mine.
     os.chdir(args.repo)
     start_background_fetch(args)  # first, so a slow check can never starve it; it is not waited for
-    deadline = started + BUDGET
+    deadline = started + args.budget
     where = clone_position(args, deadline)
     if where is None:
         return 0

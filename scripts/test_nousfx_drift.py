@@ -12,11 +12,20 @@ import stat
 import subprocess
 import sys
 import time
+import types
 import unittest
 
 from test_nousfx_sync import Base, HERE, read, write
 
+WIDE_BUDGET = 60.0
+STUCK_SYNC_SECONDS = 30
 GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def children_cpu():
+    """CPU seconds used by finished child processes (0 on Windows). Unlike a clock, it barely moves under load."""
+    t = os.times()
+    return t.children_user + t.children_system
 
 
 def git(cwd, *args):
@@ -43,14 +52,28 @@ class DriftBase(Base):
         git(self.repo, "commit", "-q", "-m", "one")
         self.installed = os.path.join(self.home, ".claude", "hooks", "nousfx-drift.py")
 
-    def run_hook(self, *extra, repo=None, env=None, tools="claude"):
-        t0 = time.monotonic()
+    def run_hook(self, *extra, repo=None, env=None, tools="claude", budget=WIDE_BUDGET):
+        """budget=None runs the hook with its own default, as a real session does."""
+        if budget is not None:
+            extra = ("--budget", str(budget), *extra)
+        t0, cpu0 = time.monotonic(), children_cpu()
         r = subprocess.run(
             [sys.executable, "-I", "-B", self.installed, "--repo", repo or self.repo, "--tools", tools,
              "--home", self.home, "--state-home", self.state, *extra],
             input="{}", capture_output=True, text=True, cwd=self.tmp, env=env or os.environ)
-        self.elapsed = time.monotonic() - t0
+        self.elapsed, self.cpu = time.monotonic() - t0, children_cpu() - cpu0
         return r
+
+    def stick_sync(self):
+        """A sync that sleeps, then reports drift: silence means the hook did not wait for it."""
+        write(os.path.join(self.repo, "scripts", "nousfx_sync.py"),
+              f"import time\ntime.sleep({STUCK_SYNC_SECONDS})\nprint('{{\"files\": 1}}')\nraise SystemExit(1)\n")
+
+    def load_hook(self):
+        spec = importlib.util.spec_from_file_location("nousfx_drift_under_test", self.installed)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
 
     def message(self, r):
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -95,10 +118,10 @@ class Quiet(DriftBase):
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_slow_sync_is_skipped_inside_the_budget(self):
-        write(os.path.join(self.repo, "scripts", "nousfx_sync.py"), "import time\ntime.sleep(30)\n")
-        r = self.run_hook()
+        self.stick_sync()
+        r = self.run_hook(budget=None)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertLess(self.elapsed, 4.0)
+        self.assertLess(self.elapsed, STUCK_SYNC_SECONDS)
 
     def test_unreadable_stdin_does_not_matter(self):
         r = subprocess.run([sys.executable, "-I", "-B", self.installed, "--repo", self.repo, "--home", self.home,
@@ -109,15 +132,40 @@ class Quiet(DriftBase):
 class Quiet2(DriftBase):
     def test_the_hook_stands_in_the_clone_before_it_starts_any_program(self):
         """Windows looks for a bare `git` in the process's own folder: that folder must be the clone."""
-        spec = importlib.util.spec_from_file_location("nousfx_drift_under_test", self.installed)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = self.load_hook()
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         seen = []
         mod.start_background_fetch = lambda args: seen.append(os.getcwd())
         mod.main(["--repo", self.repo, "--home", self.home, "--state-home", self.state])
         self.assertEqual(seen, [self.repo])
+
+
+class Budget(DriftBase):
+    """NFX-239: only a test widens the budget."""
+    def limits(self, *extra):
+        """The time limit the hook gives each program, by name, with nothing run."""
+        mod = self.load_hook()
+        self.addCleanup(os.chdir, os.getcwd())
+        seen = {}
+
+        def fake_run(cmd, cwd, timeout):
+            name = cmd[1] if cmd[0] == "git" else "sync"
+            seen[name] = timeout
+            return subprocess.CompletedProcess(cmd, 0, {"symbolic-ref": "main", "sync": ""}.get(name, "0"), "")
+
+        mod.run = fake_run
+        mod.start_background_fetch = lambda args: None
+        mod.time = types.SimpleNamespace(monotonic=lambda: 100.0)
+        self.assertEqual(mod.main(["--repo", self.repo, *extra]), 0)
+        return {name: round(limit, 6) for name, limit in seen.items()}
+
+    def test_the_default_is_two_seconds_and_git_gets_six_tenths(self):
+        self.assertEqual(self.limits(), {"rev-parse": 0.6, "symbolic-ref": 0.6, "sync": 2.0, "rev-list": 0.6})
+
+    def test_a_wider_budget_widens_every_limit(self):
+        self.assertEqual(self.limits("--budget", "60"),
+                         {"rev-parse": 18.0, "symbolic-ref": 18.0, "sync": 60.0, "rev-list": 18.0})
 
 
 class Warns(DriftBase):
@@ -129,7 +177,7 @@ class Warns(DriftBase):
         self.assertIn("python3 -B scripts/nousfx_sync.py", msg)
         self.assertIn(self.repo, msg)
         self.assertNotIn("--tools", msg)
-        self.assertLess(self.elapsed, 2.0)
+        self.assertLess(self.cpu, 2.0)
 
     def stub_sync(self, counts, rc=1):
         write(os.path.join(self.repo, "scripts", "nousfx_sync.py"),
@@ -196,7 +244,7 @@ class Warns(DriftBase):
         msg = self.message(self.run_hook())
         self.assertIn("byte budget", msg)
         self.assertNotIn("out of date", msg)
-        self.assertLess(self.elapsed, 2.0)
+        self.assertLess(self.cpu, 2.0)
 
     def test_windows_message_says_python(self):
         self.drift()
@@ -305,9 +353,14 @@ class Behind(DriftBase):
         write(os.path.join(self.repo, ".git", "FETCH_HEAD"), "")  # a fetch just ran: the hook starts none
         self.stub = os.path.join(self.tmp, "stubbin")
         self.mark = os.path.join(self.tmp, "fetch-started")
+        self.fetched = os.path.join(self.tmp, "fetch-finished")
         real = shutil.which("git")
         write(os.path.join(self.stub, "git"),
-              f'#!/bin/sh\nfor a in "$@"; do if [ "$a" = fetch ]; then touch "{self.mark}"; sleep 3; exit 0; fi; done\n'
+              f'#!/bin/sh\nfor a in "$@"; do\n'
+              f'if [ "$a" = fetch ]; then touch "{self.mark}"; i=0\n'
+              f'while [ -d "{self.stub}" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n'
+              f'if [ -d "{self.stub}" ]; then touch "{self.fetched}"; fi; exit 0; fi\n'
+              f'if [ "$a" = rev-list ]; then sleep "${{STUB_REV_LIST_SLEEP:-0}}"; fi\ndone\n'
               f'exec "{real}" "$@"\n')
         os.chmod(os.path.join(self.stub, "git"), os.stat(os.path.join(self.stub, "git")).st_mode | stat.S_IXUSR)
         self.env = {**os.environ, "PATH": self.stub + os.pathsep + os.environ["PATH"]}
@@ -321,6 +374,19 @@ class Behind(DriftBase):
             git(other, "commit", "-q", "-m", f"c{i}")
         git(other, "push", "-q", "origin", "main")
         git(self.repo, "fetch", "-q", "origin")  # what an earlier background fetch would have done
+
+    def wait_for_fetch_start(self):
+        deadline = time.monotonic() + 30
+        while not os.path.exists(self.mark) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(self.mark), "the fetch was never started")
+
+    @unittest.skipIf(os.name == "nt", "the stub git is a POSIX shell script")
+    def test_a_slow_git_is_waited_for_when_the_budget_is_wide(self):
+        self.push_from_elsewhere(1)
+        slower_than_the_default = {**self.env, "STUB_REV_LIST_SLEEP": "2.5"}
+        self.assertEqual(self.run_hook(env=slower_than_the_default, budget=None).stdout, "")
+        self.assertIn("1 commit behind", self.message(self.run_hook(env=slower_than_the_default)))
 
     def test_up_to_date_prints_nothing(self):
         self.assertEqual(self.run_hook(env=self.env).stdout, "")
@@ -352,23 +418,31 @@ class Behind(DriftBase):
     @unittest.skipIf(os.name == "nt", "the stub git is a POSIX shell script")
     def test_a_slow_check_cannot_starve_the_fetch(self):
         os.utime(os.path.join(self.repo, ".git", "FETCH_HEAD"), (1, 1))
-        write(os.path.join(self.repo, "scripts", "nousfx_sync.py"), "import time\ntime.sleep(30)\n")
-        self.run_hook(env=self.env)
-        deadline = time.monotonic() + 3
-        while not os.path.exists(self.mark) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(os.path.exists(self.mark), "the fetch was starved by the slow check")
+        self.stick_sync()
+        self.run_hook(env=self.env, budget=None)
+        self.wait_for_fetch_start()
 
     @unittest.skipIf(os.name == "nt", "the stub git is a POSIX shell script")
     def test_old_fetch_starts_a_background_fetch_without_waiting_for_it(self):
         os.utime(os.path.join(self.repo, ".git", "FETCH_HEAD"), (1, 1))
         r = self.run_hook(env=self.env)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertLess(self.elapsed, 2.0)  # the stub fetch sleeps 3 s
-        deadline = time.monotonic() + 3
-        while not os.path.exists(self.mark) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(os.path.exists(self.mark), "the fetch was never started")
+        self.assertFalse(os.path.exists(self.fetched), "the hook waited for the fetch")
+        self.wait_for_fetch_start()
+
+    def test_the_hook_starts_the_fetch_and_never_touches_it_again(self):
+        mod = self.load_hook()
+        os.utime(os.path.join(self.repo, ".git", "FETCH_HEAD"), (1, 1))
+        started = []
+        process_nobody_can_wait_for = object()
+
+        def popen(cmd, **kwargs):
+            started.append(cmd)
+            return process_nobody_can_wait_for
+
+        mod.subprocess = types.SimpleNamespace(Popen=popen, DEVNULL=subprocess.DEVNULL)
+        mod.start_background_fetch(types.SimpleNamespace(repo=self.repo))
+        self.assertEqual(started, [["git", "fetch", "--quiet", "origin", "main"]])
 
     @unittest.skipIf(os.name == "nt", "the stub git is a POSIX shell script")
     def test_recent_fetch_starts_none(self):
@@ -390,8 +464,8 @@ class AgyFormat(DriftBase):
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "agy")
 
-    def run_agy(self, *extra, tools="claude,agy"):
-        return self.run_hook("--format", "agy", *extra, tools=tools,
+    def run_agy(self, *extra, tools="claude,agy", budget=WIDE_BUDGET):
+        return self.run_hook("--format", "agy", *extra, tools=tools, budget=budget,
                              env={**os.environ, "NOUSFX_AGY_VERSION": "1.5.20"})
 
     def test_drift_emits_inject_steps_single_line(self):
@@ -413,8 +487,8 @@ class AgyFormat(DriftBase):
         write(os.path.join(self.repo, "scripts", "nousfx_sync.py"), "raise RuntimeError('boom')\n")
         r = self.run_agy()
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        write(os.path.join(self.repo, "scripts", "nousfx_sync.py"), "import time\ntime.sleep(30)\n")
-        r = self.run_agy()
+        self.stick_sync()
+        r = self.run_agy(budget=None)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_feature_branch_emits_user_markdown_only(self):
