@@ -20,6 +20,7 @@ def section(text, heading):
 
 
 SKILL = read("claude", "skills", "review-loop", "SKILL.md")
+RECORD = read("claude", "skills", "review-loop", "references", "record.md")
 
 
 class Dispositions(unittest.TestCase):
@@ -41,6 +42,9 @@ class Dispositions(unittest.TestCase):
         self.assertIn("report it as open and count it in `--findings`", self.sec)
         self.assertIn("A `med` under 60 is never `fix-now`", self.sec)
 
+    def test_fix_now_lows_are_fixed_before_the_final_argon_call(self):
+        self.assertIn("Fix the `fix-now` lows after any Fable pass and before the final Argon call", self.sec)
+
     def test_follow_up_is_a_draft_that_claude_never_files(self):
         self.assertIn("docs/agents/ticket-template.md", self.sec)
         self.assertIn("never create the ticket", self.sec)
@@ -61,9 +65,64 @@ class DeltaRound(unittest.TestCase):
         self.assertIn("git diff <tree1> <tree2>", self.sec)
         self.assertIn("GIT_INDEX_FILE", self.sec)
 
-    def test_a_bad_fix_is_reverted_to_follow_up(self):
+    def test_a_bad_fix_for_a_low_is_reverted_to_follow_up(self):
         self.assertIn("revert that fix", self.sec)
-        self.assertIn("`follow-up`", self.sec)
+        self.assertIn("a fixed low's finding becomes a `follow-up`", self.sec)
+
+    def test_runs_for_every_unseen_fix(self):
+        # NFX-344: it was skipped unless a fix-now low was fixed, so fixes from the last round went unreviewed.
+        for phrase in ("whenever the final tree holds a fix no reviewer has seen", "whatever its severity",
+                       "however the loop ended", "the last round at the cap", "the tie-breaker",
+                       "the Fable final pass", "the final Argon call", "Skip it only when there is no such fix"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.sec)
+        self.assertNotIn("Skip it when no `fix-now` low was fixed", self.sec)
+
+    def test_bad_high_or_med_fix_stays_open(self):
+        for phrase in ("the finding of a fixed `high` or `med` is open and counted in `--findings`",
+                       "never a `follow-up`"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.sec)
+        self.assertNotIn("mark its finding `follow-up`", self.sec)
+
+    def test_snapshot_is_taken_before_each_review(self):
+        self.assertIn("Before each call that reviews the whole diff", self.sec)
+        ref = read("claude", "skills", "review-loop", "references", "findings.md")
+        self.assertIn("a call that only asks for evidence", ref)
+        step = "rite the snapshot tree"
+        self.assertLess(SKILL.index(step), SKILL.index("Call the tier's reviewer subagent with"))
+        self.assertIn(step, read("claude", "skills", "review-loop", "references", "fable.md"))
+        self.assertIn("The newest whose reviewer gave a report is `<tree1>`", self.sec)
+        self.assertIn("if it is unknown or was written after a fix it should show, review the full diff", self.sec)
+        self.assertNotIn("Before the first such fix", self.sec)
+
+    def test_nothing_is_fixed_after_it(self):
+        self.assertIn("After it, only revert", self.sec)
+        self.assertNotIn("repair or revert it", RECORD)
+        self.assertIn("revert it, never repair it", RECORD)
+        self.assertIn("only the scratch proof list may change", RECORD)
+
+    def test_one_delta_round_follows_the_final_argon_call(self):
+        self.assertIn("the final Argon call, the delta round and Record the review follow", SKILL)
+        body = section(RECORD, "Record the review")
+        for step in ("final Argon call", "/via check", "testfail.py attest", "failure_modes.py check", "prove.py base-check"):
+            self.assertLess(body.index(step), body.index("the delta round"), step)
+        self.assertLess(body.index("the delta round"), body.index("run-check --stamp"))
+        self.assertIn("the checks `references/record.md` puts before it", self.sec)
+        self.assertIn("then the checks that can still ask for a fix, then the delta round", SKILL)
+        for name in ("fable.md", "gemini.md"):
+            with self.subTest(ref=name):
+                self.assertIn("the delta round reviews it", read("claude", "skills", "review-loop", "references", name))
+
+    def test_checks_that_ask_for_a_fix_agree_on_the_order(self):
+        testfail = read("claude", "skills", "review-loop", "references", "testfail.md")
+        self.assertIn("before the delta round, while a `no` can still be fixed", testfail)
+        self.assertLess(self.sec.index("run `tier.py`"), self.sec.index("write `<tree2>`"))
+        prove = read("claude", "skills", "review-loop", "scripts", "prove.py")
+        for printed in ("passes on the base", "passes without the change"):
+            with self.subTest(printed=printed):
+                self.assertIn(printed, RECORD)
+                self.assertIn(printed, prove)
 
     def test_the_stamp_run_tests_the_final_tree(self):
         # NFX-138: the delta round adds no suite run of its own.
@@ -71,6 +130,30 @@ class DeltaRound(unittest.TestCase):
 
     def test_runs_before_record_the_review(self):
         self.assertLess(SKILL.index("## Delta round"), SKILL.index("## Record the review"))
+
+
+class FindingLog(unittest.TestCase):
+    """NFX-344: SKILL.md says when to log, references/findings.md says how."""
+
+    def test_skill_names_when_to_log(self):
+        sec = section(SKILL, "Record the review (last step)")
+        for phrase in ("before `--mark`", "`scripts/session_report.py finding`", "every round with none",
+                       "`references/findings.md`"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, sec)
+
+    def test_reference_holds_the_logging_rules(self):
+        ref = read("claude", "skills", "review-loop", "references", "findings.md")
+        for phrase in ("--none", "never quote code", "as reported", "never counts as a clean review", "say so and go on",
+                       "in single quotes", "--id='H1'", "a reason that starts with `Correction:`", "Only such an entry replaces an earlier one",
+                       "starts one above the highest `round`", "end each command with `|| echo \"FAILED <n>\"`", "that it finds outside a fix, is not fixed"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, ref)
+
+    def test_gate_doc_describes_the_delta_round(self):
+        text = read("docs", "review-gate.md")
+        self.assertIn("### Delta round and findings log (NFX-344)", text)
+        self.assertIn("findings.jsonl", text)
 
 
 class ProofCheck(unittest.TestCase):

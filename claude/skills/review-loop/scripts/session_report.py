@@ -5,6 +5,9 @@ Usage:
   session_report.py decide KEY --decision T --why T --rejected T --evidence POINTER --result T
                     [--supersedes ID] [--lesson T] [--held REASON] [--unverified T] [--term "word: meaning"]
                     [--adr TITLE] [--name N [--new]] [--date YYYY-MM-DD]
+  session_report.py finding KEY --round N --kind full|delta --reviewer AGENT --id ID --severity high|med|low
+                    --confidence 0-100|none --outcome fixed|rejected|follow-up|note|open [--reason T]
+  session_report.py finding KEY --round N --kind full|delta --reviewer AGENT --none
   session_report.py render [--name N] [--date YYYY-MM-DD] [--prs FILE] [--proofs FILE]
   session_report.py watch add --slug S --ticket KEY --evidence POINTER --note T [--harness | --project] [--new]
                     [--date YYYY-MM-DD]
@@ -27,6 +30,10 @@ INCONCLUSIVE). --adr TITLE flags a decision that meets the ADR bar (the delete-c
 review loop's ADR step turns it into docs/adr/NNNN-<slug>.md. A held entry, or a correction of one, gets no --adr.
 A refused `decide` names every bad field and the key at once, with one example line.
 `render` warns on stderr when a SHA or path does not resolve; PRs and URLs are not checked.
+
+`finding` appends what became of one review finding to findings.jsonl in the ticket's report folder, or with --none
+a round that found nothing (NFX-344), so rounds can be judged from records. --reason is needed unless the outcome is
+fixed, and never quotes code. IDs are kept as reported and entries are never merged. `render` does not read it.
 
 `watch` keeps the watch-item ledger (NFX-272), so a retro counts a mistake across tickets and projects. Rows go
 to <root>/<project>/watch.jsonl (--project) or the literal <root>/NousFX/watch.jsonl (--harness: the fix belongs
@@ -153,6 +160,11 @@ def append_line(path, line):
         os.close(fd)
 
 
+def findings_only(folder):
+    names = set(os.listdir(folder)) if os.path.isdir(folder) else set()
+    return "findings.jsonl" in names and not names & {"decisions.jsonl", "report.md"}
+
+
 def report_dir(args, repo, key=None, guess=None, refuse_unknown=False):
     parent = os.path.join(report_root(), project_name(repo) or "project", "reports")
     refuse_inside_checkout(parent, repo)
@@ -160,6 +172,8 @@ def report_dir(args, repo, key=None, guess=None, refuse_unknown=False):
     if not args.date:  # a name keeps one folder across days: the newest one made for it
         for candidate in (name, guess):  # guess: render's ticket key from the branch, tried only with no name
             same = dated_folders(parent, candidate) if candidate else []
+            if not name:
+                same = [d for d in same if not findings_only(os.path.join(parent, d))]
             if same:
                 return os.path.join(parent, same[-1])
             if name:
@@ -168,7 +182,8 @@ def report_dir(args, repo, key=None, guess=None, refuse_unknown=False):
     if not DATE_RE.match(date):
         die("--date must look like 2026-11-19.", 2)
     if not name:  # render: take the one report of that date
-        found = sorted(d for d in os.listdir(parent) if d.startswith(date + "-")) if os.path.isdir(parent) else []
+        found = sorted(d for d in os.listdir(parent) if d.startswith(date + "-")
+                       and not findings_only(os.path.join(parent, d))) if os.path.isdir(parent) else []
         if len(found) != 1:
             die("%d reports for %s; pass --name." % (len(found), date), 2)
         name = found[0][len(date) + 1:]
@@ -224,6 +239,65 @@ def cmd_decide(args):
             "Nothing was written." % args.supersedes, 2)
     path = os.path.join(directory, "decisions.jsonl")
     append_line(path, json.dumps(entry, ensure_ascii=False))
+    print(path)
+    return 0
+
+
+KINDS = ("full", "delta")
+SEVERITIES = ("high", "med", "low")
+OUTCOMES = ("fixed", "rejected", "follow-up", "note", "open")
+NONE_REFUSES = ("id", "severity", "confidence", "outcome", "reason")
+FINDING_EXAMPLE = ('session_report.py finding NFX-344 --round 2 --kind full --reviewer reviewer-high --id=\'H1\' '
+                   '--severity high --confidence 85 --outcome rejected --reason=\'The caller already checks it\'')
+
+
+def finding_problems(key, values, none):
+    """The refusal line for each bad field. A value is never echoed: it may be a secret."""
+    problems = []
+    if not KEY_RE.match(key):
+        problems.append("KEY is not a ticket key like NFX-344.")
+    if not re.fullmatch(r"[1-9][0-9]?", values["round"]):
+        problems.append("--round is a whole number from 1 to 99.")
+    if values["kind"] not in KINDS:
+        problems.append("--kind is one of: %s." % ", ".join(KINDS))
+    if not SLUG_RE.match(values["reviewer"]) or len(values["reviewer"]) > 64:
+        problems.append("--reviewer is the agent's name in kebab case, at most 64 characters.")
+    if none:
+        problems += ["--none logs a round with no findings, so it takes no --%s." % f for f in NONE_REFUSES if values[f]]
+        return problems
+    if not re.fullmatch(r"[^\s`]{1,128}", values["id"]) or not values["id"].isprintable():
+        problems.append("--id is the finding's ID as reported: at most 128 characters, no spaces or backticks.")
+    if values["severity"] not in SEVERITIES:
+        problems.append("--severity is one of: %s." % ", ".join(SEVERITIES))
+    if not re.fullmatch(r"[0-9]{1,2}|100|none", values["confidence"]):
+        problems.append("--confidence is a whole number from 0 to 100, or none when the source gives none.")
+    if values["outcome"] not in OUTCOMES:
+        problems.append("--outcome is one of: %s." % ", ".join(OUTCOMES))
+    reason = values["reason"]
+    if not reason and values["outcome"] != "fixed":
+        problems.append("--reason is empty: every outcome but fixed needs one.")
+    if len(reason) > 300 or "`" in reason or not reason.isprintable():
+        problems.append("--reason is one printable line of at most 300 characters, with no backticks: never quote code.")
+    return problems
+
+
+def cmd_finding(args):
+    key = (args.key or "").strip()
+    values = {f: (getattr(args, f) or "").strip() for f in ("round", "kind", "reviewer") + NONE_REFUSES}
+    problems = finding_problems(key, values, args.none)
+    if any(has_secret(v) for v in [key] + list(values.values())):
+        problems.append("a value looks like a secret. Nothing was written.")
+    refuse(problems, "Example: " + FINDING_EXAMPLE)
+    entry = dict(key=key, time=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                 round=int(values["round"]), kind=values["kind"], reviewer=values["reviewer"],
+                 id=values["id"] or None, severity=values["severity"] or None,
+                 confidence=int(values["confidence"]) if values["confidence"].isdigit() else None,
+                 outcome=values["outcome"] or "none", reason=values["reason"])
+    try:
+        path = os.path.join(report_dir(args, repo_paths(), key), "findings.jsonl")
+        append_line(path, json.dumps(entry, ensure_ascii=False))
+    except OSError as e:
+        die("the finding was not logged: %s" % e)
     print(path)
     return 0
 
@@ -648,6 +722,14 @@ def main():
     for field in FIELDS:
         d.add_argument("--" + field)
     d.set_defaults(func=cmd_decide)
+    f = sub.add_parser("finding", formatter_class=argparse.RawDescriptionHelpFormatter, description=(
+        "Append what became of one review finding, or with --none a round that found nothing.\n"
+        "A refusal names every bad field at once and writes nothing.\n\nExample:\n  " + FINDING_EXAMPLE))
+    f.add_argument("key", nargs="?")  # and no choices or types below: argparse stops at the first bad field
+    for field in ("round", "kind", "reviewer") + NONE_REFUSES:
+        f.add_argument("--" + field, nargs="?")
+    f.add_argument("--none", action="store_true", help="the round had no findings")
+    f.set_defaults(func=cmd_finding, name=None, date=None)
     r = sub.add_parser("render")
     r.set_defaults(func=cmd_render)
     r.add_argument("--prs")
