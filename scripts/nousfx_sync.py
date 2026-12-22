@@ -14,6 +14,7 @@ Writes under <home>/.claude (tool "claude", the default):
   hooks/review-gate.py       the gate hook and its parser, copied from the repo
   hooks/pr_create_parser.py
   hooks/device_guard.py      PreToolUse: no new emulator or simulator without my OK (NFX-341)
+  hooks/context_warn.py      PostToolUse, UserPromptSubmit: asks for /handoff when the context gets big (NFX-188)
   hooks/git_refs.py          the default-branch rule --mark shares with tier.py (NFX-108)
   agents/*.md                from harness/agents (roles) and harness/models.toml (role -> model)
 NousBoard (nousfx_board.py): from the clone at <home>/Projects/NousBoard or [nousboard] path in local.toml,
@@ -52,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import typing
 
 import nousfx_agents
 import nousfx_agy
@@ -68,14 +70,33 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 GATE_BUDGET, GATE_TIMEOUT = nousfx_agy.GATE_BUDGET, nousfx_agy.GATE_TIMEOUT  # one budget for every gate hook
 HOOK_FILES = nousfx_agy.GATE_FILES  # the gate and its parser: the same pair goes to Claude and to agy
 DRIFT_HOOK = nousfx_agy.DRIFT_FILE  # copied to Claude and agy (SessionStart, NFX-317)
-TESTFAIL_HOOK = "testfail-running.py"  # Claude only: agy's matcher is run_command, so it has no Edit/Write event (NFX-271)
-TESTFAIL_MATCHER = "Edit|Write|NotebookEdit"
-GUARD_HOOK = nousfx_agy.GUARD_FILE  # copied to Claude and agy; asks or denies before a device is created (NFX-341)
-GUARD_MATCHER = "Bash|PowerShell"
-CLAUDE_HOOK_FILES = HOOK_FILES + nousfx_agy.MARK_FILES + (DRIFT_HOOK, TESTFAIL_HOOK, GUARD_HOOK)  # git_refs.py: --mark needs it (NFX-108)
 DRIFT_TIMEOUT = nousfx_agy.DRIFT_TIMEOUT  # seconds; the hook keeps its own 2 s budget and skips quietly past it
-TESTFAIL_TIMEOUT = DRIFT_TIMEOUT
-MATCHER = "Bash|PowerShell|mcp__.*create_pull_request"
+
+
+class ClaudeHook(typing.NamedTuple):
+    """One hook sync copies from claude/hooks and registers in ~/.claude/settings.json. A new hook is one row.
+    `matcher` None matches every call. `args` follow the script path, with {repo} and {tools} filled in.
+    Rows register in table order, and the gate stays first."""
+    file: str
+    events: tuple
+    matcher: str | None
+    timeout: int
+    args: str = ""
+
+
+CLAUDE_HOOKS = (
+    ClaudeHook(HOOK_FILES[0], ("PreToolUse",), "Bash|PowerShell|mcp__.*create_pull_request", GATE_TIMEOUT,
+               f" --budget {GATE_BUDGET}"),
+    # Claude only: agy's matcher is run_command, so it has no Edit/Write event (NFX-271)
+    ClaudeHook("testfail-running.py", ("PreToolUse",), "Edit|Write|NotebookEdit", DRIFT_TIMEOUT),
+    # Claude and agy: asks or denies before a device is created (NFX-341)
+    ClaudeHook(nousfx_agy.GUARD_FILE, ("PreToolUse",), "Bash|PowerShell", nousfx_agy.GUARD_TIMEOUT),
+    ClaudeHook(DRIFT_HOOK, ("SessionStart",), "startup", DRIFT_TIMEOUT, ' --repo "{repo}" --tools {tools}'),
+    # Claude only: asks for /handoff when the context gets big (NFX-188)
+    ClaudeHook("context_warn.py", ("PostToolUse", "UserPromptSubmit"), None, 5),
+)
+# The parser and git_refs.py are imported by the gate, not registered (git_refs.py: --mark needs it, NFX-108)
+CLAUDE_HOOK_FILES = HOOK_FILES[1:] + nousfx_agy.MARK_FILES + tuple(row.file for row in CLAUDE_HOOKS)
 TOOLS = nousfx_mcp.TOOLS
 RULES_BUDGET = 6450  # bytes of generated rules (header excluded), local layers included; warn only (NFX-78; 6144 until NFX-158, 6400 until NFX-281)
 # Bytes of harness/AGENTS.md + the Claude overlay, what every Claude session loads. A ratchet that test_rules_single_copy
@@ -249,33 +270,24 @@ def merge_board(hooks, command, win):
             del hooks[event]
 
 
-def merge_settings(current, gate_path, win, drift=None, deny=None, where="settings.json", *, prefix, testfail=None, guard=None,
-                   board=None):
-    """Register the review gate, the testfail-running Edit/Write warning when `testfail` is its path, and, when
-    `drift` is (script, repo, tools), the session-start drift warning. `board` is NousBoard's hook command,
-    False to remove it (no clone), or None to leave those entries alone.
+def merge_settings(current, paths, win, repo="", tools=(), deny=None, where="settings.json", *, prefix, board=None):
+    """Register the CLAUDE_HOOKS rows `paths` (file name -> installed path) names. `repo` and `tools` fill in their args.
+    `board` is NousBoard's hook command, False to remove it (no clone), or None to leave those entries alone.
     `deny` is the list of deny rules sync owns (None: leave permissions as they are). The auto-mode allow entry
     for the `prefix` branches is always merged."""
     cfg = json.loads(current) if current else {}
     if not isinstance(cfg, dict):
         raise SyncError(f"{where} is not a JSON object; fix it first", 2)
-    py = interpreter(win)
     hooks = cfg.setdefault("hooks", {})
-    # -I: PYTHONPATH must not shadow stdlib in the hooks
-    gate = owned_hook(f'{py} -I -B "{gate_path}" --budget {GATE_BUDGET}', GATE_TIMEOUT, win)
-    replace_owned(hooks.setdefault("PreToolUse", []), "review-gate.py", {"matcher": MATCHER, "hooks": [gate]})
-    if testfail:
-        warn_edit = owned_hook(f'{py} -I -B "{testfail}"', TESTFAIL_TIMEOUT, win)
-        replace_owned(hooks.setdefault("PreToolUse", []), TESTFAIL_HOOK,
-                      {"matcher": TESTFAIL_MATCHER, "hooks": [warn_edit]})
-    if guard:
-        ask = owned_hook(f'{py} -I -B "{guard}"', nousfx_agy.GUARD_TIMEOUT, win)
-        replace_owned(hooks.setdefault("PreToolUse", []), GUARD_HOOK, {"matcher": GUARD_MATCHER, "hooks": [ask]})
-    if drift:
-        script, repo, tools = drift
-        warn = owned_hook(f'{py} -I -B "{script}" --repo "{repo}" --tools {",".join(tools)}', DRIFT_TIMEOUT, win)
-        replace_owned(hooks.setdefault("SessionStart", []), DRIFT_HOOK,
-                      {"matcher": "startup", "hooks": [warn]})  # not on resume, clear or compact
+    for row in CLAUDE_HOOKS:
+        if row.file not in paths:
+            continue
+        # -I: PYTHONPATH must not shadow stdlib in the hooks
+        command = f'{interpreter(win)} -I -B "{paths[row.file]}"' + row.args.format(repo=repo, tools=",".join(tools))
+        entry = {"matcher": row.matcher} if row.matcher else {}
+        entry["hooks"] = [owned_hook(command, row.timeout, win)]
+        for event in row.events:
+            replace_owned(hooks.setdefault(event, []), row.file, entry)
     if board is not None:
         merge_board(hooks, board, win)
     if deny is not None:
@@ -293,10 +305,7 @@ def claude_files(repo, home, state, platform, tools, prefix, board=None, board_h
     native = native_for(win)
     board_cmd = {"add": lambda: nousfx_board.hook_command(home, board, win, native), "remove": lambda: False,
                  "keep": lambda: None}[board_hook]()
-    gate_cmd = native(os.path.join(claude, "hooks", "review-gate.py"))
-    drift_cmd = native(os.path.join(claude, "hooks", DRIFT_HOOK))
-    testfail_cmd = native(os.path.join(claude, "hooks", TESTFAIL_HOOK))
-    guard_cmd = native(os.path.join(claude, "hooks", GUARD_HOOK))
+    hook_paths = {row.file: native(os.path.join(claude, "hooks", row.file)) for row in CLAUDE_HOOKS}
     wanted = {os.path.join(claude, "CLAUDE.md"): build_rules(repo, state, home, prefix)}
     wanted.update(nousfx_agents.plan_agents(repo, claude, SyncError))
     for name in CLAUDE_HOOK_FILES:
@@ -308,9 +317,8 @@ def claude_files(repo, home, state, platform, tools, prefix, board=None, board_h
     settings = os.path.join(claude, "settings.json")
     deny = nousfx_deny.wanted_rules(nousfx_deny.load_excludes(state, SyncError))
     try:
-        wanted[settings] = merge_settings(read_or_none(settings), gate_cmd, win,
-                                          (drift_cmd, native(repo), sorted(tools, key=TOOLS.index)), deny, settings,
-                                          prefix=prefix, testfail=testfail_cmd, guard=guard_cmd, board=board_cmd)
+        wanted[settings] = merge_settings(read_or_none(settings), hook_paths, win, native(repo),
+                                          sorted(tools, key=TOOLS.index), deny, settings, prefix=prefix, board=board_cmd)
     except ValueError as e:
         raise SyncError(f"{settings} is not valid JSON ({e}); fix it first", 2)
     return wanted

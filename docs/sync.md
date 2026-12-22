@@ -13,8 +13,8 @@ harness/overlays/agy.overlay.md    agy only: no Skill tool, review before PR by 
         |
         v   python3 -B scripts/nousfx_sync.py [--tools claude,agy]
 ~/.claude/CLAUDE.md                generated, header holds a hash of the sources and names them by path
-~/.claude/settings.json            review gate, device guard, drift warning, NousBoard unread hook, deny list and auto-mode allow rules (other settings kept)
-~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py, testfail-running.py and device_guard.py
+~/.claude/settings.json            review gate, device guard, drift warning, context-size warning, NousBoard unread hook, deny list and auto-mode allow rules (other settings kept)
+~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py, testfail-running.py, device_guard.py and context_warn.py
 ~/.gemini/config/plugins/nousfx/   (agy) hooks.json, and hooks/ with agy_gate.py, its own copy of the gate and device_guard.py
 ```
 
@@ -58,6 +58,20 @@ While `testfail.py run` tests a work tree, it keeps a `claude-testfail-running` 
 agy has no session-start hook (only `PreToolUse` is proven), so its rules carry a line that asks the model to run `--check --summary --tools agy` at the start of a session and report drift. Sync fills the clone's path into that line.
 
 Sync also registers `device_guard.py` as a `PreToolUse` hook (Claude: `Bash|PowerShell`; agy: `run_command`). Before `avdmanager create`, `simctl create` or `simctl clone` it makes Claude Code ask me, and denies under `bypassPermissions`, `VIA_UNATTENDED` or agy. Any other command, and any error of its own, passes. The `emulator-slot` and `simulator-slot` skills are the way to get a device. To turn it off, remove the entry that names `device_guard.py`; the next sync puts it back.
+
+## Context size warning
+
+Sync registers `~/.claude/hooks/context_warn.py` on `PostToolUse` and `UserPromptSubmit`. When the main thread's context crosses a threshold, Claude is told once to finish the step, run `/handoff` and suggest a new session. It never blocks, ignores subagents, and says nothing on any error.
+
+| Warning | At | Override in the project's `.nousfx/project.toml` |
+|---|---|---|
+| First | 150,000 tokens, or 60% of the window when that is lower | `[context_warn]` `first = <tokens>` |
+| Second | 80% of the window | `[context_warn]` `second = <tokens>` |
+
+- The window is `autoCompactWindow` in the project's `.claude/settings.json`, then in `~/.claude/settings.json`, else 300,000. A per-model window under `modelSettings` is not read.
+- A threshold warns again only after the size drops below it, for example after a compact.
+- Cloud: `project-setup` copies the hook into the repo and registers it there, and `--project` keeps that copy fresh. Cloud sessions opened on that one repo run it. Threads of a claude.ai project and sessions with several repos do not run a repo's hooks ([Claude Code docs](https://code.claude.com/docs/en/settings#settings-in-cloud-sessions)).
+- To turn it off, remove both entries that name `context_warn.py`; the next sync puts them back.
 
 ## Rules budget
 
