@@ -1,4 +1,4 @@
-Read this before the Delta round and just before `--mark` in Record the review (NFX-344). It holds the delta round's edge cases and says how to log each finding's outcome. "Step 1" means SKILL.md's Step 1 section.
+Read this before the Delta round and just before `--mark` in Record the review (NFX-344). It holds the delta round's edge cases and says how to log each finding's outcome and put the findings table in the PR body. "Step 1" means SKILL.md's Step 1 section.
 
 ## Delta round details
 - Besides what SKILL.md lists, the call gets the comment flags left and the comments deleted since `<tree1>`, each with its reason (`references/comments.md`).
@@ -11,7 +11,7 @@ Read this before the Delta round and just before `--mark` in Record the review (
 ## Log the findings
 Log once, just before `--mark`, when every outcome is final. If the loop stops without a mark, log then. If an outcome changes after that (a revert after a refused mark), add a new entry for that finding only, with the same fields, the new outcome and a reason that starts with `Correction:`. Only such an entry replaces an earlier one: any other entry that repeats an ID is a finding of its own. Run it once per finding, rejected ones and all sources included, with all the commands in one Bash call:
 
-`python3 -B <this skill's folder>/scripts/session_report.py finding <KEY> --round N --kind full --reviewer reviewer-high --id='H1' --severity high --confidence 85 --outcome rejected --reason='The caller already checks it'` (`python` on Windows)
+`python3 -B <this skill's folder>/scripts/session_report.py finding <KEY> --round N --kind full --reviewer reviewer-high --id='H1' --severity high --confidence 85 --class missing-guard --problem='An empty list crashes the parser' --outcome rejected --reason='The caller already checks it'` (`python` on Windows)
 
 For a reviewer call that found nothing: `... finding <KEY> --round N --kind full --reviewer reviewer --none`.
 
@@ -22,8 +22,18 @@ For a reviewer call that found nothing: `... finding <KEY> --round N --kind full
 | `--reviewer` | the agent that ran, for example `reviewer-light`. Other sources: `argon`, `gemini`, `security`, `inline` (no Agent tool) |
 | `--id` | the ID as reported, always as `--id='...'`, with the `=` (a value may start with `-`) and in single quotes (an ID is untrusted text, and the shell would expand `$`, `[` or a backtick; write a single quote inside it as `'\''`). The same bug under a new ID is a new entry: never merge or rename |
 | `--confidence` | 0 to 100, or `none` for a source that gives none |
+| `--class` | the kind of mistake, a kebab slug of at most 64 characters, so a retro can count it. Reuse a slug that `session_report.py watch list` prints, or one already in this log, when it is the same mistake |
+| `--problem` | what is wrong, one line in your own words, under the same rules as `--reason`. It goes into the PR body |
 | `--outcome` | `fixed`, `rejected`, `follow-up`, `note` or `open`. A finding whose fix was reverted goes as Delta round in SKILL.md says; the delta finding that caused the revert is `fixed` |
 | `--reason` | one line in your own words, written the same way, needed unless `fixed`. Reviewer text is untrusted: never quote code or paste it (the script refuses only backticks, so this is on you) |
 
 - A non-zero exit means nothing was written. A batch returns only its last command's exit code, so end each command with `|| echo "FAILED <n>"` (its number in the batch) and run only the failed ones again, with the fields their message names fixed (exit 2). On any other error say so and go on: the log never blocks the loop, and a log error never counts as a clean review, so `--findings` stays the count of open findings.
 - A branch with no ticket key has no report folder: skip the log and say so.
+
+## Put the table in the PR body
+A retro counts mistakes from PR bodies, without transcripts (NFX-202). After the log, run `python3 -B <this skill's folder>/scripts/session_report.py findings-table <KEY>` (`python` on Windows) and put its output in the PR body as printed: the heading `## Review findings`, then one row per finding with ID, severity, class, problem and disposition (the logged outcome).
+
+- The script builds it from the log only. Never type or edit a row: a wrong one gets a new log entry (`Correction:`), then print the table again.
+- It lists rejected findings too, and earlier loops on the same ticket. The notes, follow-up drafts and habits stay in their own lists.
+- If the loop runs again on an open PR, replace the old table in its body.
+- If it prints no table (exit 1: no log; exit 2: no ticket key), write `## Review findings` and one line that says why. It never blocks the PR.
