@@ -3,7 +3,7 @@
 The pinned `retro` skill says how to run a retro. These are our additions; apply them with it.
 
 ## Inputs
-- The review comments on the wave's PRs, the reviewer's findings, and the `habit:` lines under Habits in each PR body.
+- The review comments on the wave's PRs, the reviewer's findings (the `## Review findings` table in each PR body), and the `habit:` lines under Habits in each PR body.
 - The decision logs: `python3 -B ~/.agents/skills/review-loop/scripts/session_report.py render --name <KEY>` output, or `~/Releases/<project>/reports/<date>-<KEY>/`.
 - The wave's result files and `followups.md` when present.
 

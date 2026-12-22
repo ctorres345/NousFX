@@ -101,7 +101,7 @@ class SessionReport(unittest.TestCase):
     def test_a_root_inside_the_repo_is_refused(self):
         env = dict(self.env, NOUSFX_REPORT_ROOT=os.path.join(ROOT, "scratch-reports"))
         r = self.run_cli("decide", "NFX-191", "--decision", "d", "--why", "w", "--rejected", "r",
-                         "--evidence", "abc1234", "--result", "open", env=env)
+                         "--evidence", "#1", "--result", "open", env=env)
         self.refused(r)
         self.assertFalse(os.path.exists(os.path.join(ROOT, "scratch-reports")))
 
@@ -112,7 +112,7 @@ class SessionReport(unittest.TestCase):
             capture_output=True, text=True).stdout.strip()))
         env = dict(self.env, NOUSFX_REPORT_ROOT=os.path.dirname(main))
         r = self.run_cli("decide", "NFX-191", "--decision", "d", "--why", "w", "--rejected", "r",
-                         "--evidence", "abc1234", "--result", "open", env=env)
+                         "--evidence", "#1", "--result", "open", env=env)
         self.refused(r)
         self.assertFalse(os.path.exists(os.path.join(main, "reports")))
 
@@ -127,7 +127,7 @@ class SessionReport(unittest.TestCase):
 
     def test_secret_shaped_text_is_refused_in_any_field(self):
         for flag in ("--decision", "--why", "--rejected", "--lesson", "--held", "--unverified", "--term", "--result"):
-            args = {"--decision": "d", "--why": "w", "--rejected": "r", "--evidence": "abc1234", "--result": "open"}
+            args = {"--decision": "d", "--why": "w", "--rejected": "r", "--evidence": "#1", "--result": "open"}
             args[flag] = "token " + GH_SECRET
             argv = ["decide", "NFX-191"] + [x for k, v in args.items() for x in (k, v)]
             self.refused(self.run_cli(*argv), flag)
@@ -177,12 +177,12 @@ class SessionReport(unittest.TestCase):
     def test_evidence_and_result_are_required_and_evidence_is_a_pointer_not_prose(self):
         for flag in ("--evidence", "--result"):
             argv = ["decide", "NFX-191", "--decision", "d", "--why", "w", "--rejected", "r",
-                    "--evidence", "abc1234", "--result", "open"]
+                    "--evidence", "#1", "--result", "open"]
             i = argv.index(flag)
             self.assertEqual(self.run_cli(*argv[:i], flag, "  ", *argv[i + 2:]).returncode, 2, flag)
             self.assertEqual(self.run_cli(*argv[:i], *argv[i + 2:]).returncode, 2, flag + " missing")
         self.assertEqual(self.decide(evidence="the tests all passed").returncode, 2)
-        for ok in ("abc1234", "#12", "scripts/x.py:40", "https://github.com/cursor/plugins"):
+        for ok in ("#12", "scripts/test_session_report.py:40", "scripts", "https://github.com/cursor/plugins"):
             self.assertEqual(self.decide(evidence=ok).returncode, 0, ok)
 
     # --- one refusal names every bad field, NFX-219 ---
@@ -208,7 +208,7 @@ class SessionReport(unittest.TestCase):
         self.assertFalse(os.path.exists(self.root))
 
     def test_each_required_field_alone_is_still_refused(self):
-        full = {"--decision": "d", "--why": "w", "--rejected": "r", "--evidence": "abc1234", "--result": "open"}
+        full = {"--decision": "d", "--why": "w", "--rejected": "r", "--evidence": "#1", "--result": "open"}
         for flag in full:
             for value in (None, "   "):
                 argv = ["decide", "NFX-219", "--date", "2026-11-19", "--name", "t"]
@@ -485,7 +485,7 @@ class SessionReport(unittest.TestCase):
                        result="AC-Proof: 2/2 manual:0 %s %s" % (sha1, sha256), lesson="short 0a1b2c3",
                        held="commit " + sha1, unverified="blob " + sha256, term="oid: " + sha1)
         r = self.render("--prs", self.prs_file())
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, 3, r.stderr)
         self.assertNotIn("redacted", r.stderr)
         main_wrote = """# Session report: 2026-11-19-t
 
@@ -606,21 +606,85 @@ class SessionReport(unittest.TestCase):
             self.assertEqual(self.render("--prs", path).returncode, 2, body)
         self.assertIsNone(self.report_path())
 
-    def test_render_warns_when_evidence_does_not_resolve(self):
+    def test_render_exits_3_and_names_each_unresolved_evidence(self):
+        # NFX-202: it only warned, so a wave's reports held dead pointers nobody saw.
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-        self.decide(evidence=head)
-        self.decide(evidence="0" * 40)
-        self.decide(evidence="no/such/file.py:3")
-        self.decide(evidence="scripts/test_session_report.py:3")
+        for evidence in (head, "0" * 40, "no/such/file.py:3", "scripts/test_reviewer_format.py:HabitLine",
+                         "scripts/test_session_report.py:3", "#7", "https://example.test/pull/7"):
+            self.decide()
+            self.hand_edit(evidence=evidence)
+        r = self.render("--prs", self.prs_file())
+        self.assertEqual(r.returncode, 3, r.stderr)
+        for dead in ("0" * 40, "no/such/file.py:3", "scripts/test_reviewer_format.py:HabitLine"):
+            self.assertIn("evidence does not resolve: " + dead, r.stderr)
+        self.assertEqual(r.stderr.count("does not resolve"), 3)
+        self.assertIn("--supersedes", r.stderr)
+        self.assertEqual(self.read_report().count("(unresolved)"), 3)
+
+    def test_a_superseded_entry_with_dead_evidence_does_not_fail_render(self):
+        self.decide()
+        self.hand_edit(evidence="0" * 40)
+        self.assertEqual(self.render("--prs", self.prs_file()).returncode, 3)
+        self.assertEqual(self.decide("--supersedes", "2").returncode, 0)
         r = self.render("--prs", self.prs_file())
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("0" * 40, r.stderr)
-        self.assertIn("no/such/file.py", r.stderr)
-        self.assertNotIn(head, r.stderr)
-        self.assertNotIn("test_session_report.py:3", r.stderr)
-        text = self.read_report()
-        self.assertIn("(unresolved)", text)
-        self.assertEqual(text.count("(unresolved)"), 2)
+        self.assertEqual(self.read_report().count("(unresolved)"), 1)
+
+    def test_the_error_names_the_flags_a_correction_must_repeat(self):
+        self.decide()
+        self.hand_edit(evidence="gone.md", lesson="l", unverified="u", held="h")
+        r = self.render("--prs", self.prs_file())
+        self.assertIn("gone.md (no such file). Its correction must repeat --lesson --unverified\n", r.stderr)
+
+    def test_evidence_under_the_home_folder_resolves(self):
+        home = os.path.join(self.tmp.name, "home")
+        os.makedirs(home)
+        open(os.path.join(home, "comments.md"), "w").close()
+        self.env.update(HOME=home, USERPROFILE=home)
+        r = self.decide(evidence="~/comments.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.render("--prs", self.prs_file()).returncode, 0)
+        self.refused(self.decide(evidence="~/gone.md"), "~/gone.md")
+
+    def test_decide_refuses_evidence_render_could_not_resolve(self):
+        tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+        for evidence, says in ((tree, "is a tree"), ("0" * 40, "no such commit"), ("AiProviderCard.kt:55", "no such file"),
+                               ("VIA-settings-default-a0ccbb60", "no such file"), (":40", "no such file")):
+            with self.subTest(evidence=evidence):
+                r = self.decide(evidence=evidence)
+                self.refused(r)
+                self.assertIn(evidence, r.stderr)
+                self.assertIn(says, r.stderr)
+                self.assertIn("file:line", r.stderr)
+        self.assertIsNone(self.report_path())
+
+    def test_decide_takes_only_a_commit_on_a_remote_branch(self):
+        # NFX-202, ANI-219: an unpushed commit is gone after an amend.
+        repo, bare = os.path.join(self.tmp.name, "repo"), os.path.join(self.tmp.name, "bare")
+
+        def git(*args):
+            r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-c",
+                                "commit.gpgsign=false", *args], cwd=repo, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        def decide(evidence):
+            return subprocess.run([sys.executable, "-B", SCRIPT, "decide", "NFX-191", "--decision", "d", "--why", "w",
+                                   "--rejected", "r", "--evidence", evidence, "--result", "ok"], cwd=repo, env=self.env,
+                                  capture_output=True, text=True)
+        os.makedirs(repo)
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "one")
+        first = git("rev-parse", "HEAD")
+        self.assertEqual(decide(first).returncode, 0, "a repo with no remote has nowhere to push")
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        git("remote", "add", "origin", bare)
+        r = decide(first)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("no remote branch this clone tracks has the commit", r.stderr)
+        git("push", "-q", "origin", "main")
+        self.assertEqual(decide(first).returncode, 0)
+        self.assertEqual(decide(first[:9]).returncode, 0)
 
     def log_entries(self):
         log = os.path.join(self.root, os.listdir(self.root)[0], "reports", "2026-11-19-t", "decisions.jsonl")
@@ -955,8 +1019,10 @@ class FindingLog(unittest.TestCase):
     """NFX-344: `finding` logs what became of each review finding, and each round that found nothing."""
 
     FULL = {"--round": "2", "--kind": "full", "--reviewer": "reviewer-high", "--id": "H1", "--severity": "high",
-            "--confidence": "85", "--outcome": "rejected", "--reason": "The caller already checks it"}
-    KEYS = ["key", "time", "round", "kind", "reviewer", "id", "severity", "confidence", "outcome", "reason"]
+            "--confidence": "85", "--class": "missing-guard", "--problem": "An empty list crashes the parser",
+            "--outcome": "rejected", "--reason": "The caller already checks it"}
+    KEYS = ["key", "time", "round", "kind", "reviewer", "id", "severity", "confidence", "class", "problem",
+            "outcome", "reason"]
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -998,7 +1064,8 @@ class FindingLog(unittest.TestCase):
         self.assertEqual(list(rows[0]), self.KEYS)
         datetime.datetime.fromisoformat(rows[0].pop("time"))
         self.assertEqual(rows[0], {"key": "NFX-344", "round": 2, "kind": "full", "reviewer": "reviewer-high",
-                                   "id": "H1", "severity": "high", "confidence": 85, "outcome": "rejected",
+                                   "id": "H1", "severity": "high", "confidence": 85, "class": "missing-guard",
+                                   "problem": "An empty list crashes the parser", "outcome": "rejected",
                                    "reason": "The caller already checks it"})
         self.assertTrue(r.stdout.strip().endswith(os.path.join("-NFX-344", "findings.jsonl")), r.stdout)
 
@@ -1051,7 +1118,9 @@ class FindingLog(unittest.TestCase):
 
     def test_each_bad_value_alone_is_refused(self):
         for flag, values in (("round", (None, "", "x", "-1", "1.5")), ("kind", (None, "Full")), ("reviewer", (None, " ")),
-                             ("id", (None, "a`b", "x" * 129)), ("severity", (None, "HIGH")), ("confidence", (None, "-1", "abc")),
+                             ("id", (None, "a`b", "x" * 129)), ("severity", (None, "HIGH")),
+                             ("class", (None, "Missing Guard", "x" * 65)),
+                             ("problem", (None, "  ", "x" * 301, "two\nlines", "`os.remove(path)` runs")), ("confidence", (None, "-1", "abc")),
                              ("outcome", (None, "none")), ("reason", ("   ", "x" * 301, "two\nlines"))):
             for value in values:
                 with self.subTest(flag=flag, value=value):
@@ -1074,7 +1143,7 @@ class FindingLog(unittest.TestCase):
         self.refused(self.finding(reason="`os.remove(path)` is safe"), "--reason", "never quote code")
 
     def test_a_secret_is_refused_and_never_echoed(self):
-        for flag in ("round", "kind", "reviewer", "id", "severity", "confidence", "outcome", "reason"):
+        for flag in ("round", "kind", "reviewer", "id", "severity", "confidence", "class", "problem", "outcome", "reason"):
             with self.subTest(flag=flag):
                 r = self.finding(**{flag: GH_SECRET})
                 self.refused(r, "looks like a secret")
@@ -1116,6 +1185,92 @@ class FindingLog(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("inside a git checkout", r.stderr)
         self.assertFalse(os.path.exists(inside))
+
+    def table(self, key="NFX-344"):
+        return self.cli("findings-table", key)
+
+    def test_the_table_has_one_row_per_finding_and_only_the_fixed_columns(self):
+        self.finding()
+        self.none()
+        self.finding(id="M2", severity="med", outcome="fixed", reason=None, problem="The log is read twice")
+        r = self.table()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, """## Review findings
+| ID | severity | class | problem | disposition |
+| --- | --- | --- | --- | --- |
+| `H1` | high | missing-guard | `An empty list crashes the parser` | rejected |
+| `M2` | med | missing-guard | `The log is read twice` | fixed |
+""")
+
+    def test_a_correction_replaces_only_the_entry_it_corrects(self):
+        self.finding(round="1", outcome="fixed", reason=None, problem="first")
+        self.finding(round="2", outcome="fixed", reason=None, problem="second")
+        self.finding(round="1", outcome="open", reason="Correction: its fix was reverted", problem="first")
+        rows = [l for l in self.table().stdout.splitlines() if l.startswith("| `")]
+        self.assertEqual(rows, ["| `H1` | high | missing-guard | `first` | open |",
+                                "| `H1` | high | missing-guard | `second` | fixed |"])
+
+    def test_a_correction_finds_its_own_bug_when_two_share_an_id(self):
+        self.finding(outcome="open", problem="first bug")
+        self.finding(outcome="open", problem="second bug")
+        self.finding(outcome="fixed", reason="Correction: fixed after all", problem="first bug")
+        rows = [l for l in self.table().stdout.splitlines() if l.startswith("| `")]
+        self.assertEqual(rows, ["| `H1` | high | missing-guard | `first bug` | fixed |",
+                                "| `H1` | high | missing-guard | `second bug` | open |"])
+
+    def test_a_correction_that_matches_nothing_keeps_its_own_row(self):
+        self.finding(id="H1")
+        self.finding(id="H2", outcome="open", reason="Correction: its fix was reverted")
+        self.assertEqual(self.table().stdout.count("| `H"), 2)
+
+    def test_hostile_text_stays_inside_its_cell(self):
+        self.finding(id="<!--|@bob", problem="Fixes #12 | <img src=x> @bob [a](http://x.test)")
+        path = os.path.join(self.root, checkout_project(), "reports")
+        log = os.path.join(path, os.listdir(path)[0], "findings.jsonl")
+        with open(log, encoding="utf-8") as f:
+            row = json.loads(f.readline())
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(row, id="H9", problem="a` b\n## Heading \\| c", outcome="x | y", severity=GH_SECRET)) + "\n")
+        r = self.table()
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[3], "| `<!--\\|@bob` | high | missing-guard | "
+                                   "`Fixes #12 \\| <img src=x> @bob [a](http://x.test)` | rejected |")
+        self.assertEqual(len(lines), 5)
+        self.assertIn("| `a' b ## Heading \\ \\| c` |", lines[4])
+        self.assertIn("x \\| y", lines[4])
+        self.assertNotIn(GH_SECRET, r.stdout + r.stderr)
+
+    def test_rounds_with_no_findings_say_so_and_a_missing_log_fails(self):
+        r = self.table()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("no findings log", r.stderr)
+        self.none()
+        r = self.table()
+        self.assertEqual((r.returncode, r.stdout), (0, "## Review findings\nNo findings in 1 logged reviewer call.\n"))
+
+    def test_a_log_from_before_the_new_fields_and_a_torn_line_still_give_a_table(self):
+        self.finding()
+        path = os.path.join(self.root, checkout_project(), "reports")
+        log = os.path.join(path, os.listdir(path)[0], "findings.jsonl")
+        with open(log, encoding="utf-8") as f:
+            row = json.loads(f.readline())
+        del row["class"], row["problem"]
+        with open(log, "w", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n{torn\n")
+        r = self.table()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("| `H1` | high | - | - | rejected |", r.stdout)
+        self.assertIn("1 unreadable log line was skipped", r.stdout)
+
+    def test_the_table_is_utf8_whatever_the_console_encoding_is(self):
+        self.finding(problem="a \u2192 b")
+        r = subprocess.run([sys.executable, "-B", SCRIPT, "findings-table", "NFX-344"], cwd=ROOT,
+                           env=dict(self.env, PYTHONIOENCODING="cp1252"), capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("a \u2192 b", r.stdout.decode("utf-8"))
+
+    def test_a_bad_key_is_refused(self):
+        self.assertEqual(self.table("nfx").returncode, 2)
 
 
 if __name__ == "__main__":

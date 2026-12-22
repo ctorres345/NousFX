@@ -226,6 +226,19 @@ class ReviewLoopSplit(unittest.TestCase):
             with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
                 self.assertIn(phrase, f.read())
 
+    def test_the_findings_table_goes_into_the_pr_body(self):
+        # NFX-202: a retro reads the findings from the PR body, so the last steps before the PR both name the table.
+        table = section(read("references", "findings.md"), "## Put the table in the PR body")
+        for word in ("session_report.py findings-table <KEY>", "PR body", "as printed", "## Review findings",
+                     "ID, severity, class, problem and disposition", "Never type or edit a row"):
+            self.assertIn(word, table)
+        record = read("references", "record.md")
+        self.assertIn("findings-table", record)
+        self.assertIn("Put the table in the PR body", record)
+        log = section(read("references", "findings.md"), "## Log the findings")
+        for word in ("--class", "--problem", "in your own words"):
+            self.assertIn(word, log)
+
     def test_decisions_are_logged_as_made_not_only_in_the_final_report(self):
         skill = read("SKILL.md")
         before_final = skill.split("## Final report")[0]

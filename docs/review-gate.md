@@ -106,7 +106,7 @@ loop ends ──► Fable pass, fix-now lows, final Argon call ──► unseen 
 - The delta round runs for any unseen fix, whatever its severity: also one from the last round at the cap. It is one round, outside the cap, over the diff from the last tree a reviewer saw to the final tree.
 - A serious problem in the fix for a `high` or `med` reverts that fix, and the finding stays open in `--findings`, so the gate blocks the PR. A reverted low becomes a `follow-up`.
 - After it only reverts are allowed. A fix that then fails `run-check --stamp` is reverted, not repaired.
-- Just before `--mark`, `session_report.py finding` appends each finding's outcome, and each round that found nothing, to `findings.jsonl` in the ticket's report folder. It is a record for later decisions about rounds: the gate does not read it, and a log error changes nothing in the mark.
+- Just before `--mark`, `session_report.py finding` appends each finding's outcome, and each round that found nothing, to `findings.jsonl` in the ticket's report folder. It is a record for later decisions about rounds: the gate does not read it, and a log error changes nothing in the mark. `session_report.py findings-table <KEY>` prints it as the `## Review findings` table for the PR body, so a retro needs no transcript (NFX-202).
 
 ### Proof stamp and the AC-Proof line (NFX-105)
 
