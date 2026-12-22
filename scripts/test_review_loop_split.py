@@ -50,6 +50,11 @@ def read(*parts):
         return f.read()
 
 
+def section(text, heading):
+    """The body under the first line that starts with `heading`, up to the next `## ` heading."""
+    return text.split("\n" + heading, 1)[1].split("\n## ", 1)[0]
+
+
 def digests(text):
     return {hashlib.sha256(l.encode()).hexdigest() for l in text.splitlines() if l.strip()}
 
@@ -136,12 +141,50 @@ class ReviewLoopSplit(unittest.TestCase):
         for word in ("references/comments.md", "after Step 0", "keep list"):
             self.assertIn(word, stub)
         ref = read("references", "comments.md")
-        self.assertTrue(ref.startswith("Read this after Step 0"))
+        self.assertTrue(ref.startswith("Read this in Step 0"))
         for word in ("scripts/comment_check.py <base hash>", "## Severity", "never blocks",
                      "If no keep-list item clearly applies, it is a finding", "rename, extract or type change",
                      "test or check", "names the external cause", "never copy it here"):
             self.assertIn(word, ref)
         self.assertTrue(os.path.isfile(os.path.join(LOOP_DIR, "scripts", "comment_check.py")))
+
+    def test_step0_clears_comment_flags(self):
+        skill = read("SKILL.md")
+        step0 = section(skill, "## Step 0")
+        self.assertIn("Then the Comment check: fix or justify every flag", step0)
+        self.assertLess(step0.index("Comment check"), step0.index("Re-run the tests"))
+        self.assertIn("Read `references/comments.md` in Step 0", section(skill, "## Comment check"))
+        self.assertIn("you clear them before round 1", read("references", "comments.md").split("\n")[0])
+
+    def test_reviewer_gets_only_the_flags_left_after_step0(self):
+        gets = section(read("references", "comments.md"), "## What the reviewer gets")
+        for phrase in ("only the flags left after Step 0, each with its reason", "plus any that later rounds add",
+                       "claim to judge, not a verdict", "the list of deleted comments",
+                       "A deleted comment that fits the keep list, or whose replacement does not cover it, is a finding",
+                       "in a synced file or outside the loop's scope is not a finding"):
+            self.assertIn(phrase, gets)
+        skill = read("SKILL.md")
+        self.assertIn("flags left after Step 0, with reasons", section(skill, "## Comment check"))
+        exceptions = skill.split("Only these get more than that, sent as written:")[1].split(". ")[0]
+        self.assertIn("flag/deletion reasons", exceptions)
+        with open(os.path.join(ROOT, "docs", "review-gate.md"), encoding="utf-8") as f:
+            doc = f.read().split("### Comment check (NFX-196)\n")[1].split("\n### ")[0]
+        self.assertIn("the reviewer judges only the flags left", doc)
+
+    def test_step0_comment_rules(self):
+        ref = read("references", "comments.md")
+        step0 = section(ref, "## Step 0")
+        for phrase in ("same keep list", "fix rules as Severity", "the count before", "the count after",
+                       "Every flag left has a reason", "List each comment you deleted",
+                       "After every later edit", "before round 1 if", "before the delta round's `<tree2>`", "Exit 2 is not a pass", "\"comment check did not run\"", "go on"):
+            self.assertIn(phrase, step0)
+        for phrase in ("it then stays deleted", "Check its quote against the list of deleted comments"):
+            self.assertIn(phrase, section(ref, "## Severity"))
+        self.assertIn("the comments deleted since `<tree1>`", section(read("references", "findings.md"), "## Delta round details"))
+        self.assertIn("Comment check (comments.md)", section(read("SKILL.md"), "## Final report"))
+        report = section(ref, "## In the final report")
+        for phrase in ("before and after Step 0", "each kept flag with its reason", "each deleted comment"):
+            self.assertIn(phrase, report)
 
     def test_record_the_review_still_names_the_final_argon_call(self):
         self.assertIn("make the final Argon call", read("SKILL.md"))
