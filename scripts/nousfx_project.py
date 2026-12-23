@@ -61,7 +61,7 @@ SKILL_FILES = (("references", "fable.md"), ("references", "gemini.md"), ("refere
                ("references", "findings.md"), ("references", "brief.md"), ("scripts", "tier.py"),
                ("scripts", "testfail.py"), ("scripts", "suite_slot.py"), ("scripts", "prove.py"),
                ("scripts", "session_report.py"), ("scripts", "comment_check.py"), ("scripts", "adr_step.py"),
-               ("scripts", "brief_evidence.py"), ("scripts", "failure_modes.py"))
+               ("scripts", "brief_evidence.py"), ("scripts", "failure_modes.py"), ("scripts", "jira_ticket.py"))
 COPIES.update({os.path.join(".claude", "skills", "review-loop", *f): os.path.join("claude", "skills", "review-loop", *f)
                for f in SKILL_FILES})
 FOLLOW_SKILL = frozenset(os.path.join(".claude", "skills", "review-loop", *f) for f in SKILL_FILES)

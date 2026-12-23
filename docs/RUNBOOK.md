@@ -288,6 +288,28 @@ python3 -I scripts/usage-report.py --days 14
 
 Look at average context per session and Fable cost. The baseline from 2026-10-19 was about $277 over 14 days, with cache reads at 60–66% of it.
 
+## Jira token for `--jira`
+
+`prove.py` and `failure_modes.py` read a ticket straight from Jira with `--jira <KEY>` (NFX-284). They need one read-only token in the macOS keychain. I make it, never an agent. Without it they exit 2 and the file form still works.
+
+1. Open https://id.atlassian.com/manage-profile/security/api-tokens and choose **Create API token with scopes**. App: Jira. Scope: `read:jira-work` only. Pick an expiry (365 days at most) and copy the token.
+2. Store it, with my Atlassian email in place of `<Atlassian email>`. The command waits for the token: paste it (nothing shows) and press Return. The token goes through a pipe, so neither the shell history nor `ps` holds it:
+
+   ```bash
+   read -rs T; printf 'add-generic-password -U -s nousfx-jira -a "%s" -w "%s"\n' "<Atlassian email>" "$T" | security -i; unset T
+   ```
+
+3. Check it from a NousFX checkout. It lists the ticket's proofs:
+
+   ```bash
+   python3 -B claude/skills/review-loop/scripts/prove.py lint --jira NFX-284
+   ```
+
+- Don't use the prompt of `security add-generic-password ... -w`: it cuts the token at 128 characters without a word, and Atlassian's are longer.
+- **Expired** (`Jira refused the token`): repeat the steps; `-U` replaces the old one.
+- **Remove:** `security delete-generic-password -s nousfx-jira`, then revoke the token on the same Atlassian page.
+- Any program running as me can ask the keychain for this item, so keep the scope read-only.
+
 ## Update pinned skills
 
 The outside skills in `harness/skills.lock.json` and the `android` CLI go stale without a sign. A weekly task runs `check`, which only reads. Applying an update is a normal session under a ticket where I read the diff first. A bump touches `harness/`, a tier 3 path, so nothing here is unattended.
