@@ -118,6 +118,12 @@ def parse_findings(text):
     return [f for f in found if f]
 
 
+def is_bare(text):
+    """True for a reply with no finding and no `checked:` line that names a file: the reviewer did not run."""
+    return not parse_findings(text) and not re.search(r"(?mi)^\W*checked\W*:[^\w\n;]*(?!(?:none|nothing)\b(?!\.\w))\w",
+                                                    text or "")
+
+
 def matches(a, b):
     same = a["file"] == b["file"] or a["file"].endswith("/" + b["file"]) or b["file"].endswith("/" + a["file"])
     return same and abs(a["line"] - b["line"]) <= LINE_WINDOW
@@ -338,6 +344,9 @@ def capture_case(session, agent_id, repo, case_id, out_dir, ui, source="nousfx",
                 break
     if not handback.strip():
         raise SystemExit("agent %s ended with no findings text; refusing to save a clean case" % agent_id)
+    if is_bare(handback):
+        print("warning: the reply of agent %s names no checked file, so the reviewer may not have run" % agent_id,
+              file=sys.stderr)
     findings = parse_findings(handback)
 
     main = _read_jsonl(main_path)
@@ -427,7 +436,7 @@ def brief(case):
         "Scope: `git diff %s` plus untracked files (`git ls-files --others --exclude-standard`). Base hash: %s."
         % (case["base"], case["base"]),
         "Required output: one finding per line, `ID | severity | confidence | file:line | problem | fix | quoted code`,"
-        " or exactly `NO FINDINGS`.",
+        " or `NO FINDINGS` plus its `checked:` line.",
         "Latest test result: not run for this replay.",
         "Report within 15 tool calls and leave the test suite to the main thread.",
         "",
@@ -453,6 +462,8 @@ def run_reviewer(case, reviewer, model, effort):
         data = json.loads(r.stdout)
         if data.get("is_error") or data.get("subtype", "success") != "success":
             raise RuntimeError("claude reported %s on %s" % (data.get("subtype") or "an error", case["id"]))
+        if is_bare(data.get("result")):
+            raise RuntimeError("the reviewer named no finding and no checked file on %s" % case["id"])
         return data
     finally:
         subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", tree], capture_output=True)
