@@ -10,7 +10,7 @@ What a repo gets, besides its MCP files (nousfx_mcp.py) and agy plugin manifest 
                        cannot record a review without one. Sync never invents a command.
   (note only)          a line when a repo with .nousfx/project.toml has no docs/agents/domain.md naming docs/adr/
                        (NFX-234): its agents never read its ADRs. Advice only; docs/adr/ itself is created lazily.
-  shared copies        .claude/hooks (gate, parser and context warning), .claude/agents/<name>.md for agents NousFX ships,
+  shared copies        .claude/hooks (gate, parser, context warning and ticket switch), .claude/agents/<name>.md for agents NousFX ships,
                        .claude/skills/review-loop (SKILL.md and the references/*.md and scripts/*.py it names): refreshed
                        only when the repo already has them (NFX-98); the named files are also created when SKILL.md is
                        there, so it never dangles (NFX-114, NFX-211). project-setup picks which; a stale copy is drift, a
@@ -48,6 +48,7 @@ COPIES = {
     os.path.join(".claude", "hooks", "pr_create_parser.py"): os.path.join("claude", "hooks", "pr_create_parser.py"),
     os.path.join(".claude", "hooks", "git_refs.py"): os.path.join("claude", "hooks", "git_refs.py"),
     os.path.join(".claude", "hooks", "context_warn.py"): os.path.join("claude", "hooks", "context_warn.py"),
+    os.path.join(".claude", "hooks", "wave_switch.py"): os.path.join("claude", "hooks", "wave_switch.py"),
     os.path.join(".claude", "skills", "review-loop", "SKILL.md"):
         os.path.join("claude", "skills", "review-loop", "SKILL.md"),
 }

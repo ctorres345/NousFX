@@ -13,8 +13,8 @@ harness/overlays/agy.overlay.md    agy only: no Skill tool, review before PR by 
         |
         v   python3 -B scripts/nousfx_sync.py [--tools claude,agy]
 ~/.claude/CLAUDE.md                generated, header holds a hash of the sources and names them by path
-~/.claude/settings.json            review gate, device guard, drift warning, context-size warning, NousBoard unread hook, deny list and auto-mode allow rules (other settings kept)
-~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py, testfail-running.py, device_guard.py and context_warn.py
+~/.claude/settings.json            review gate, device guard, drift warning, context-size warning, ticket-switch stop, NousBoard unread hook, deny list and auto-mode allow rules (other settings kept)
+~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py, testfail-running.py, device_guard.py, context_warn.py and wave_switch.py
 ~/.gemini/config/plugins/nousfx/   (agy) hooks.json, and hooks/ with agy_gate.py, its own copy of the gate and device_guard.py
 ```
 
@@ -72,6 +72,16 @@ Sync registers `~/.claude/hooks/context_warn.py` on `PostToolUse` and `UserPromp
 - A threshold warns again only after the size drops below it, for example after a compact.
 - Cloud: `project-setup` copies the hook into the repo and registers it there, and `--project` keeps that copy fresh. Cloud sessions opened on that one repo run it. Threads of a claude.ai project and sessions with several repos do not run a repo's hooks ([Claude Code docs](https://code.claude.com/docs/en/settings#settings-in-cloud-sessions)).
 - To turn it off, remove both entries that name `context_warn.py`; the next sync puts them back.
+
+## Ticket switch
+
+Sync registers `~/.claude/hooks/wave_switch.py` on `PreToolUse` (`Bash|PowerShell`) and on `SessionStart` for `/clear`. One ticket per session: when a session that worked `cesar/NFX-1` moves to `cesar/NFX-2` with `git switch`, `git checkout` or `git branch -m`, the command is blocked and Claude is told to run `/handoff` and start a new session. Main, the same ticket, `<KEY>-shots` and branches without a ticket name pass, and `/clear` starts over.
+
+- A session's tickets are the ticket branches it moved to. The branch a checkout was already on counts only after the session commits or pushes there, so a fresh session that opens on the last ticket's branch can leave it.
+- Subagents are ignored. `bash -c`, scripts, `git switch -`, `git worktree add` and `gh pr checkout` are not looked into, and any error lets the command run.
+- To keep both tickets in one session, put `NOUSFX_SAME_SESSION=1` right before the git command (Bash only). The hook asks me, and sync writes an ask rule for it too. It stays blocked under `bypassPermissions` or `VIA_UNATTENDED`.
+- Cloud: `project-setup` copies and registers it like the context size warning, and a repo that is already set up needs `project-setup` again for the registration. Cloud has no ask rules, so it has no override: a real exception means a new thread.
+- To turn it off, remove both entries that name `wave_switch.py`; the next sync puts them back.
 
 ## Rules budget
 

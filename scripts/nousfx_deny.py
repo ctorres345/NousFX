@@ -70,6 +70,9 @@ RULES = EXCLUDABLE + GATE_RULES
 # The gate hook also runs on Windows' PowerShell tool, whose rules have the same shape as Bash rules.
 ASK_RULES = tuple(f"{tool}(*review-gate.py*{flag}*)" for tool in ("Bash", "PowerShell")
                   for flag in ("--skip", "--tier-override", "--allow-branch", "--via-skip"))
+# The one-ticket-per-session override (NFX-187). Bash only, like the override itself. The docs do not say whether a rule sees
+# a leading assignment, so wave_switch.py asks too.
+ASK_RULES += ("Bash(*NOUSFX_SAME_SESSION=*)",)
 # Allow rules (permissions.allow) for read-only gate commands an agent must run unprompted (NFX-155). Exact text,
 # no "*": a wildcard would also allow e.g. `rm x/review-gate.py marker`. `marker` only reads the marker, so auto
 # mode's classifier, which denies hashing the marker file by hand, has nothing to judge. Bash only: its shell

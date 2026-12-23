@@ -582,6 +582,35 @@ class ContextWarnHook(Base):
             self.assertNotIn("context_warn.py", files, base)
 
 
+class WaveSwitchHook(Base):
+    """NFX-187: the ticket-switch hook is two rows (one per matcher) and one copied file."""
+
+    def entries(self, event):
+        return [e for e in json.loads(read(self.settings))["hooks"][event] if "wave_switch.py" in e["hooks"][0]["command"]]
+
+    def test_registered_once_per_event_behind_the_gate(self):
+        script = os.path.join(self.home, ".claude", "hooks", "wave_switch.py")
+        for _ in range(2):
+            self.assertEqual(self.sync().returncode, 0)
+            for event, matcher in (("PreToolUse", "Bash|PowerShell"), ("SessionStart", "clear")):
+                entry, = self.entries(event)
+                self.assertEqual(entry["matcher"], matcher)
+                self.assertEqual([h["command"] for h in entry["hooks"]], [f'python3 -I -B "{script}"'])
+        hooks = json.loads(read(self.settings))["hooks"]
+        self.assertIn("review-gate.py", hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertTrue(any("nousfx-drift.py" in e["hooks"][0]["command"] for e in hooks["SessionStart"]))
+        self.assertEqual(read(script), read(os.path.join(ROOT, "claude", "hooks", "wave_switch.py")))
+        self.assertEqual(self.sync("--check").returncode, 0)
+
+    def test_the_file_is_planned_once(self):
+        self.assertEqual(len(nousfx_sync.CLAUDE_HOOK_FILES), len(set(nousfx_sync.CLAUDE_HOOK_FILES)))
+
+    def test_not_copied_for_agy(self):
+        self.sync("--tools", "claude,agy")
+        for base, _, files in os.walk(os.path.join(self.home, ".gemini")):
+            self.assertNotIn("wave_switch.py", files, base)
+
+
 class RulesBudget(Base):
     """NFX-78: the budget covers the whole generated rules, local layers included, and only warns."""
     RULE = "- Always run the full test suite before you push a branch."

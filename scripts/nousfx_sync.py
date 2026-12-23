@@ -15,6 +15,7 @@ Writes under <home>/.claude (tool "claude", the default):
   hooks/pr_create_parser.py
   hooks/device_guard.py      PreToolUse: no new emulator or simulator without my OK (NFX-341)
   hooks/context_warn.py      PostToolUse, UserPromptSubmit: asks for /handoff when the context gets big (NFX-188)
+  hooks/wave_switch.py       PreToolUse, SessionStart clear: one ticket per session (NFX-187)
   hooks/git_refs.py          the default-branch rule --mark shares with tier.py (NFX-108)
   agents/*.md                from harness/agents (roles) and harness/models.toml (role -> model)
 NousBoard (nousfx_board.py): from the clone at <home>/Projects/NousBoard or [nousboard] path in local.toml,
@@ -74,7 +75,8 @@ DRIFT_TIMEOUT = nousfx_agy.DRIFT_TIMEOUT  # seconds; the hook keeps its own 2 s 
 
 
 class ClaudeHook(typing.NamedTuple):
-    """One hook sync copies from claude/hooks and registers in ~/.claude/settings.json. A new hook is one row.
+    """One hook sync copies from claude/hooks and registers in ~/.claude/settings.json. A new hook is one row, or one
+    per matcher when its events need different ones.
     `matcher` None matches every call. `args` follow the script path, with {repo} and {tools} filled in.
     Rows register in table order, and the gate stays first."""
     file: str
@@ -94,9 +96,12 @@ CLAUDE_HOOKS = (
     ClaudeHook(DRIFT_HOOK, ("SessionStart",), "startup", DRIFT_TIMEOUT, ' --repo "{repo}" --tools {tools}'),
     # Claude only: asks for /handoff when the context gets big (NFX-188)
     ClaudeHook("context_warn.py", ("PostToolUse", "UserPromptSubmit"), None, 5),
+    # Claude only: stops a second ticket in one session, and forgets the first on /clear (NFX-187)
+    ClaudeHook("wave_switch.py", ("PreToolUse",), "Bash|PowerShell", 10),
+    ClaudeHook("wave_switch.py", ("SessionStart",), "clear", 10),
 )
 # The parser and git_refs.py are imported by the gate, not registered (git_refs.py: --mark needs it, NFX-108)
-CLAUDE_HOOK_FILES = HOOK_FILES[1:] + nousfx_agy.MARK_FILES + tuple(row.file for row in CLAUDE_HOOKS)
+CLAUDE_HOOK_FILES = HOOK_FILES[1:] + nousfx_agy.MARK_FILES + tuple(dict.fromkeys(row.file for row in CLAUDE_HOOKS))
 TOOLS = nousfx_mcp.TOOLS
 RULES_BUDGET = 6450  # bytes of generated rules (header excluded), local layers included; warn only (NFX-78; 6144 until NFX-158, 6400 until NFX-281)
 # Bytes of harness/AGENTS.md + the Claude overlay, what every Claude session loads. A ratchet that test_rules_single_copy

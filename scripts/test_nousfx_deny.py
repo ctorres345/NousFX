@@ -59,7 +59,8 @@ class Rules(unittest.TestCase):
 
     def test_ask_rules_cover_the_gate_waivers(self):
         self.assertEqual(ASK, [f"{tool}(*review-gate.py*{flag}*)" for tool in ("Bash", "PowerShell")
-                               for flag in ("--skip", "--tier-override", "--allow-branch", "--via-skip")])
+                               for flag in ("--skip", "--tier-override", "--allow-branch", "--via-skip")]
+                         + ["Bash(*NOUSFX_SAME_SESSION=*)"])
         self.assertIn("Bash(*review-gate.py*--skip*)", ASK)
         self.assertIn("Bash(*review-gate.py*--via-skip*)", ASK)  # NFX-20: "--via-skip" does not contain "--skip"
         self.assertIn("PowerShell(*review-gate.py*--allow-branch*)", ASK)
@@ -261,6 +262,15 @@ class Sync(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(read(self.settings))["permissions"]["ask"], ["Bash(git push *)"] + ASK)
         self.assertEqual(self.sync("--check").returncode, 0)
+
+    def test_sync_writes_the_ask_rule_for_the_SameSession_override(self):
+        """NFX-187: once, also after a second sync, and it matches the override the hook takes."""
+        for _ in range(2):
+            self.assertEqual(self.sync().returncode, 0)
+        rules = [r for r in json.loads(read(self.settings))["permissions"]["ask"] if "SAME_SESSION" in r]
+        self.assertEqual(rules, ["Bash(*NOUSFX_SAME_SESSION=*)"])
+        for command in ("NOUSFX_SAME_SESSION=1 git switch x", "cd y && NOUSFX_SAME_SESSION=1 git switch x"):
+            self.assertTrue(fnmatch.fnmatchcase(f"Bash({command})", rules[0]))
 
     def test_unknown_exclusion_fails_before_writing(self):
         write(os.path.join(self.state, "deny.toml"), 'exclude = ["**/.env.example"]\n')

@@ -1159,6 +1159,49 @@ class ContextWarnCloud(Fixture):
                       read(os.path.join(ROOT, "claude", "skills", "project-setup", "SKILL.md")))
 
 
+class WaveSwitchCloud(Fixture):
+    """NFX-187: the cloud route of the ticket-switch hook, as ContextWarnCloud."""
+
+    def setUp(self):
+        super().setUp()
+        self.proj = os.path.join(self.tmp, "proj")
+        self.copy = os.path.join(self.proj, ".claude", "hooks", "wave_switch.py")
+        os.makedirs(self.proj)
+        self.hooks = jload(os.path.join(ROOT, "claude", "skills", "project-setup", "assets", "settings.json"))["hooks"]
+
+    def test_a_stale_copy_is_refreshed_and_a_missing_one_is_not_created(self):
+        self.ok("--project", self.proj, "--tools", "claude")
+        self.assertFalse(os.path.exists(self.copy))
+        write(self.copy, "stale\n")
+        self.ok("--project", self.proj, "--tools", "claude")
+        self.assertEqual(read(self.copy), read(os.path.join(ROOT, "claude", "hooks", "wave_switch.py")))
+
+    def test_the_asset_registers_it_behind_the_gate_and_on_clear(self):
+        gate, switch = self.hooks["PreToolUse"]
+        self.assertIn("review-gate.py", gate["hooks"][0]["command"])
+        clear, = self.hooks["SessionStart"]
+        self.assertEqual((switch["matcher"], clear["matcher"]), ("Bash|PowerShell", "clear"))
+        self.assertEqual(switch["hooks"], clear["hooks"])
+
+    def test_both_guards_let_it_run_only_with_a_copy_and_no_global_hook(self):
+        home = os.path.join(self.tmp, "guard home")
+
+        def run():
+            r = subprocess.run(["sh", "-c", self.hooks["PreToolUse"][1]["hooks"][0]["command"]], capture_output=True, text=True,
+                               input="{}", env={**os.environ, "HOME": home, "CLAUDE_PROJECT_DIR": self.proj})
+            self.assertEqual(r.stderr, "")
+            return r.returncode, r.stdout.strip()
+
+        self.assertEqual(run(), (0, ""), "the project has no copy")
+        write(self.copy, "import sys\nprint('ran')\nsys.exit(2)\n")
+        self.assertEqual(run(), (2, "ran"), "a block must reach Claude Code")
+        write(os.path.join(home, ".claude", "hooks", "wave_switch.py"), "print('global')\n")
+        self.assertEqual(run(), (0, ""))
+
+    def test_project_setup_lists_the_file(self):
+        self.assertIn("`.claude/hooks/wave_switch.py`", read(os.path.join(ROOT, "claude", "skills", "project-setup", "SKILL.md")))
+
+
 class DelegationSplit(unittest.TestCase):
     """NFX-314: 'Keep edits in the main thread.' lives in the Claude overlay, not in agy's generated rules."""
 
