@@ -64,6 +64,10 @@ class EvalError(Exception):
     """The eval cannot go on. Never a score for the agent."""
 
 
+class BadCopy(Exception):
+    """The agent left its copy in a state that is not safe to touch. A fail of the agent."""
+
+
 def default_state():
     return os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "evals")
 
@@ -76,7 +80,7 @@ def plain_env():
 
 
 def run_git(cwd, *args):
-    r = subprocess.run(["git", "-C", cwd, *args], env=plain_env(), capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", cwd, *args], env=plain_env(), capture_output=True, text=True, errors="replace")
     if r.returncode != 0:
         raise EvalError("git %s failed: %s" % (args[0], r.stderr.strip()[:300]))
     return r.stdout.strip()
@@ -274,10 +278,16 @@ def make_repo(task, tmp, prefix):
 
 
 def restore_git_config(repo, original):
-    """Undo what the agent may have set in the copy's git config or hooks: git runs both, and the next git calls are ours."""
+    """Undo what the agent may have set in the copy's git config or hooks: git runs both, and the next git calls are ours.
+    A second repo inside the copy has a config of its own that git runs too, so it is refused."""
     folder = os.path.join(repo, ".git")
     if os.path.islink(folder) or not os.path.isdir(folder):
-        raise EvalError("the agent replaced the .git folder of its copy")
+        raise BadCopy("the .git folder of the copy was replaced")
+    for at, dirs, files in os.walk(repo):
+        if at != repo and ".git" in dirs + files:
+            raise BadCopy("another git repo is inside the copy: %s" % os.path.relpath(at, repo))
+        if at == repo:
+            dirs.remove(".git")
     for name in ("config", "config.worktree", "commondir", "hooks"):
         path = os.path.join(folder, name)
         if os.path.isdir(path) and not os.path.islink(path):
@@ -307,17 +317,37 @@ def claude_command(task, home, model, budget):
             "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home))]
 
 
+LIVE = set()
+
+
+def kill_tree(pid):
+    """Kill a process, its process group and all that descends from it, also what has a session of its own."""
+    children = collections.defaultdict(list)
+    for line in subprocess.run(["ps", "-axo", "ppid=,pid="], capture_output=True, text=True).stdout.splitlines():
+        parent, child = map(int, line.split())
+        children[parent].append(child)
+    tree = [pid]
+    for p in tree:
+        tree += children[p]
+    for kill, p in [(os.killpg, pid)] + [(os.kill, p) for p in tree]:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            kill(p, signal.SIGKILL)
+
+
 def run_capped(cmd, timeout, **kw):
-    """(exit code, stdout, stderr), or None when the command ran past `timeout`; its whole process group is killed then."""
+    """(exit code, stdout, stderr), or None when the command ran past `timeout`; all it started is killed then."""
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         start_new_session=True, **kw)
+                         errors="replace", start_new_session=True, **kw)
+    LIVE.add(p.pid)
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(p.pid, signal.SIGKILL)
-        p.communicate()
+        kill_tree(p.pid)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.communicate(timeout=10)
         return None
+    finally:
+        LIVE.discard(p.pid)
     return p.returncode, out, err
 
 
@@ -411,6 +441,14 @@ def check_tools(tasks):
         raise EvalError("the acceptance sandbox does not start: %s" % r.stderr.strip()[:300])
 
 
+def changes(repo):
+    """What the agent did, for the log. The agent can break this too, and then the log says so."""
+    try:
+        return run_git(repo, "log", "-p", "origin/main..HEAD") + "\n" + run_git(repo, "status", "--short")
+    except EvalError as e:
+        return str(e)
+
+
 def run_task(task, n, args, home, sha, prefix, logs):
     with tempfile.TemporaryDirectory(prefix="harness-eval-") as tmp:
         tmp = os.path.realpath(tmp)
@@ -420,16 +458,20 @@ def run_task(task, n, args, home, sha, prefix, logs):
         start = time.monotonic()
         data, note = run_claude(claude_command(task, home, args.model, args.budget), repo, clean_env(home), args.timeout)
         seconds = round(time.monotonic() - start)
-        restore_git_config(repo, git_config)
-        ok, why = accept(task, repo)
-        gate, gate_why = gate_result(home, repo, tmp)
+        gate, gate_why, diff = "", "", ""
+        try:
+            restore_git_config(repo, git_config)
+            gate, gate_why = gate_result(home, repo, tmp)
+            diff = changes(repo)
+            ok, why = accept(task, repo)
+        except BadCopy as e:
+            ok, why = False, str(e)
         usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
         session = data.get("session_id", "")
         rounds = "" if note == "timeout" else review_rounds(home, session)
         tokens = sum(u.get(k, 0) for u in usage for k in TOKEN_KEYS)
         if not tokens and note != "timeout":
             raise EvalError("claude reported no token usage for %s" % task["id"])
-        diff = run_git(repo, "log", "-p", "origin/main..HEAD") + "\n" + run_git(repo, "status", "--short")
     with open(os.path.join(logs, "%s-%d.json" % (task["id"], n)), "w", encoding="utf-8") as f:
         json.dump({"claude": data, "note": note, "accept": why, "gate": gate_why, "diff": diff}, f, indent=2)
     return {"label": args.label, "harness": sha[:9], "task": task["id"], "task_sha": task["sha"], "run": n,
@@ -499,7 +541,8 @@ def cmd_run(args):
 
 def run_all(todo, args, home, sha, prefix, logs, out):
     """Run the tasks, `-j` at a time, and add each row to the CSV as it finishes. Returns the first outage, or None:
-    after one, no new run starts, since a limit or a lost sign-in would burn every run that follows."""
+    after one, no new run starts, since a limit or a lost sign-in would burn every run that follows. Ctrl-C counts as one, and
+    ends the runs in progress too."""
     lock, errors = threading.Lock(), []
 
     def one(item):
@@ -522,7 +565,12 @@ def run_all(todo, args, home, sha, prefix, logs, out):
                   "round(s), %(tokens)s tokens, $%(cost_usd)s, %(seconds)ss %(note)s" % row, flush=True)
 
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        list(pool.map(one, todo))
+        try:
+            list(pool.map(one, todo))
+        except KeyboardInterrupt:
+            errors.insert(0, "interrupted")
+            for pid in list(LIVE):
+                kill_tree(pid)
     return errors[0] if errors else None
 
 

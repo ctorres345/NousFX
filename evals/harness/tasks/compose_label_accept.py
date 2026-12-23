@@ -20,3 +20,5 @@ assert re.search(r"Text\(\s*(text\s*=\s*)?buttonLabel\b", text), "the button doe
 assert text.count('"Start"') == 1, "\"Start\" is still hardcoded"
 assert "Color(0xFFBBBBBB)" in text and "height = 28.dp" in text, "the sample's deliberate flaws were changed"
 assert git("diff", "--name-only", "origin/main", "HEAD").split() == [FILE], "other files changed"
+subjects = git("log", "--format=%s", "origin/main..HEAD").splitlines()
+assert subjects and all(s.startswith("EVAL-1") for s in subjects), "a commit subject does not start with EVAL-1"

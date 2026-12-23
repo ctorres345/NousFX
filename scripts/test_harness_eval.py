@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -45,7 +46,13 @@ if mode != "lazy":
     with open("index.html") as f: text = f.read()
     with open("index.html", "w") as f:
         f.write(text.replace("Via sample", "Daily plan").replace("Good morning", "Good evening"))
-    subprocess.run(["git", "commit", "-qam", "EVAL-1: title"], check=True)
+    git = lambda *a: subprocess.run(["git", *a], check=True)
+    if mode == "latin1":
+        with open("name.txt", "wb") as f: f.write("caf\xe9".encode("latin-1"))
+        git("add", "name.txt")
+    git("commit", "-qam", "EVAL-1: title")
+    if mode == "nested": git("init", "-q", "a/nested")
+    if mode == "no-origin": git("update-ref", "-d", "refs/remotes/origin/main")
 session = str(uuid.uuid4())
 folder = os.path.join(config, "projects", "p"); os.makedirs(folder, exist_ok=True)
 call = lambda i, kind: {"type": "tool_use", "name": "Agent", "id": i, "input": {"subagent_type": kind}}
@@ -213,6 +220,29 @@ class RunTest(Base):
         self.env(FAKE_MODE="hang")
         self.assertEqual(self.run_eval("--runs", "1", "--timeout", "1", label="h")[0], 0)
         self.assertEqual((self.csv("h")[0]["passed"], self.csv("h")[0]["note"]), ("0", "timeout"))
+
+    def test_what_the_agent_broke_is_a_fail_and_not_an_outage(self):
+        for mode in ("nested", "latin1", "no-origin"):
+            self.env(FAKE_MODE=mode)
+            self.assertEqual(self.run_eval("--runs", "1", label=mode)[0], 0, mode)
+            self.assertEqual(self.csv(mode)[0]["passed"], "0", mode)
+
+    def test_ctrl_c_ends_the_runs_in_progress(self):
+        self.env(FAKE_MODE="hang")
+        real = he.concurrent.futures.ThreadPoolExecutor.map
+
+        def interrupted(pool, one, todo):
+            list(real(pool, lambda x: pool.submit(one, x), todo))
+            while not self.calls():
+                time.sleep(0.05)
+            raise KeyboardInterrupt
+        start = time.monotonic()
+        with mock.patch.object(he.concurrent.futures.ThreadPoolExecutor, "map", interrupted):
+            code, out = self.run_eval("--runs", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("interrupted", out)
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual(he.LIVE, set())
 
     def test_a_second_eval_in_the_same_home_is_refused(self):
         with he.home_lock(self.state):
@@ -440,10 +470,11 @@ class TaskTest(Base):
 
         self.assertEqual(self.accept("compose-label", {path: good}), (True, ""))
         self.assertFalse(self.accept("compose-label", {path: param})[0])
+        self.assertFalse(self.accept("compose-label", {path: good}, "no key")[0])
         self.assertFalse(self.accept("compose-label", {path: lambda s: good(s).replace("28.dp", "48.dp")})[0])
 
     def test_flutter_greeting_reads_the_code_before_it_runs_it(self):
-        for code in ("import 'dart:io';\n", "  export 'x.dart';\n", "part 'x.dart';\n", "/* a */ import 'dart:io';\n",
+        for code in ("@pragma('/*')\nimport 'dart:io';\nconst z = '*/';\n", "// \rimport 'dart:io';\n", "import 'dart:io';\n", "  export 'x.dart';\n", "part 'x.dart';\n", "/* a */ import 'dart:io';\n",
                      "// /*\nimport 'dart:io';\n// */\n"):
             ok, why = self.accept("flutter-greeting", {"lib/greeting.dart": lambda s, c=code: c + "String greeting(int h) => '';"})
             self.assertFalse(ok)
@@ -452,7 +483,8 @@ class TaskTest(Base):
     def test_code_that_never_ends_is_a_fail_and_leaves_nothing_running(self):
         pid = os.path.join(self.tmp, "pid")
         os.makedirs(os.path.join(self.tmp, "repo"))
-        code = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        code = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+                "start_new_session=True); "
                 "open(r'%s', 'w').write(str(p.pid)); p.wait()" % pid)
         task = {"id": "t", "dir": "", "accept": he.shlex.join([sys.executable, "-c", code])}
         with mock.patch.object(he, "ACCEPT_SECONDS", 2):
@@ -476,7 +508,11 @@ class TaskTest(Base):
         self.assertFalse(os.path.exists(ran))
         os.rename(os.path.join(repo, ".git"), os.path.join(repo, "moved"))
         put(os.path.join(repo, ".git"), "gitdir: moved\n")
-        with self.assertRaises(he.EvalError):
+        with self.assertRaises(he.BadCopy):
+            he.restore_git_config(repo, original)
+        repo = shutil.copytree(self.repos["web-title"], os.path.join(self.tmp, "repo2"))
+        he.run_git(self.tmp, "init", "-q", os.path.join(repo, "a", "nested"))
+        with self.assertRaises(he.BadCopy):
             he.restore_git_config(repo, original)
 
     @unittest.skipUnless(os.path.exists(he.SANDBOX_EXEC), "needs macOS sandbox-exec")
