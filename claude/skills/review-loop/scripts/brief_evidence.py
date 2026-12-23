@@ -3,9 +3,11 @@
 
   brief_evidence.py --base HASH [--ticket FILE --table FILE] [--comments FILE|none] [--timeout SECONDS]
 
+--jira KEY in place of --ticket FILE lets failure_modes.py read the ticket from Jira (NFX-345; macOS only).
+
 Four parts, always all four, each from the script beside this one:
   Test-fail check   `testfail.py attest`: the verdict of the last `testfail.py run` on this tree. Nothing is run here.
-  Failure modes     `failure_modes.py check TICKET TABLE`: its lines, and the FM<n> rows of TABLE.
+  Failure modes     `failure_modes.py check` on the ticket and TABLE: its lines, and the FM<n> rows of TABLE.
   Comment check     `comment_check.py HASH`: the flags left, each with its reason, the deleted comments, the keep list.
   Accepted ADRs     `adr_step.py --accepted`, so not its flagged decisions: those are the builder's notes.
 A part with no result prints `did not run: <reason>`. A `no` verdict or a missing failure mode is a result.
@@ -19,8 +21,8 @@ comment was deleted:
 A kept flag is matched by file and text, since line numbers move; equal flags take their entries in order.
 
 Read-only. Exit 0 when the block is ready to send, also with parts that did not run; 1 when it printed a flag with no
-reason, a kept entry matches no flag or --comments was not given (stderr says which); 2 on bad input (one of --ticket and
---table without the other included), with no block.
+reason, a kept entry matches no flag or --comments was not given (stderr says which); 2 on bad input (--table and one of
+--ticket and --jira go together), with no block.
 """
 import argparse
 import contextlib
@@ -98,13 +100,19 @@ def test_fail(args):
 
 
 def failure_modes(args):
-    if not (args.ticket or args.table):
-        raise DidNotRun("no --ticket and --table given")
-    if not (args.ticket and args.table):
-        raise Refused("--ticket and --table go together")
-    read_text(args.ticket)
+    if args.jira is None and not (args.ticket or args.table):
+        raise DidNotRun("no --ticket and --table given, and no --jira")
+    if args.jira is not None and args.ticket:
+        raise Refused("--jira and --ticket exclude each other")
+    if not args.table or (args.jira is None and not args.ticket):
+        raise Refused("--table and one of --ticket and --jira go together")
+    if args.jira is None:
+        read_text(args.ticket)
+        ticket = args.ticket
+    else:
+        ticket = f"--jira={args.jira}"
     rows = [l.strip() for l in read_text(args.table).splitlines() if TABLE_ROW.match(l)]
-    return result(args.timeout, "Failure-Modes:", "failure_modes.py", "check", args.ticket, args.table) + rows
+    return result(args.timeout, "Failure-Modes:", "failure_modes.py", "check", ticket, args.table) + rows
 
 
 def read_comments(path):
@@ -175,6 +183,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="brief_evidence.py", description=__doc__.split("\n")[0])
     parser.add_argument("--base", required=True, help="the merge base hash")
     parser.add_argument("--ticket", help="the ticket text, as for failure_modes.py")
+    parser.add_argument("--jira", metavar="KEY", help="read the ticket from Jira, in place of --ticket")
     parser.add_argument("--table", help="the file with the filled failure-mode table")
     parser.add_argument("--comments", help="the kept and deleted comments with their reasons, or none")
     parser.add_argument("--timeout", type=float, default=60, help="seconds per sub-script (default: 60)")

@@ -61,7 +61,7 @@ class Case(unittest.TestCase):
         return {name: body.strip() for name, body in zip(found[::2], found[1::2])}
 
 
-class Block(Case):
+class StubCase(Case):
     def block(self, *extra, code=0, stubs=None, missing=(), args=None):
         folder = os.path.join(self.tmp, "scripts")
         shutil.rmtree(folder, ignore_errors=True)
@@ -83,6 +83,8 @@ class Block(Case):
             if other != name:
                 self.assertNotIn("did not run", parts[other])
 
+
+class Block(StubCase):
     def test_all_four_parts(self):
         parts = self.block()
         self.assertEqual(parts["Test-fail check"], "Tests-Fail-Without: yes t1 base:b1\n  failing: test_x")
@@ -213,6 +215,57 @@ class Block(Case):
                 r = self.run_script(SCRIPT, "--base", "b1", "--comments", self.write("notes.txt", text))
                 self.assertEqual((r.returncode, r.stdout), (2, ""))
                 self.assertIn("notes.txt", r.stderr)
+
+
+class JiraTicket(StubCase):
+    """`--jira KEY` in place of `--ticket FILE` (NFX-345). No case reaches Jira or the keychain."""
+    NOT_RUN = "import sys\nprint(%r, file=sys.stderr)\nsys.exit(2)"
+
+    def jira(self, key="NFX-1", **kwargs):
+        return self.block(args=["--jira", key, "--table", self.table, "--comments", "none"], **kwargs)
+
+    def test_the_key_goes_to_the_check_and_the_rows_come_with_its_line(self):
+        for code in (0, 1):
+            with self.subTest(code=code):
+                stub = ("import sys\nassert sys.argv[1:] == ['check', '--jira=NFX-1', %r], sys.argv\n"
+                        "print('Failure-Modes: 2 listed, 1 tested, 1 waived, 0 missing')\nsys.exit(%d)"
+                        % (self.table, code))
+                self.assertEqual(self.jira(stubs={"failure_modes.py": stub})["Failure modes"],
+                                 "Failure-Modes: 2 listed, 1 tested, 1 waived, 0 missing\n"
+                                 "| FM1 one | `test_x` |\n| FM2 two | waived: wording |")
+
+    def test_with_ticket_or_without_table_is_refused(self):
+        for key in ("NFX-1", ""):
+            for args in (["--ticket", self.ticket, "--table", self.table], ["--ticket", self.ticket], []):
+                with self.subTest(key=key, args=args):
+                    r = self.run_script(SCRIPT, "--base", "b1", "--comments", "none", "--jira", key, *args)
+                    self.assertEqual((r.returncode, r.stdout), (2, ""))
+                    self.assertIn("Blocked: ", r.stderr)
+                    self.assertIn("--jira", r.stderr)
+
+    def test_a_failed_fetch_says_why_and_the_other_parts_print(self):
+        cause = "Blocked: cannot reach Jira (no DNS answer; offline?)."
+        self.assert_only_failed(self.jira(stubs={"failure_modes.py": self.NOT_RUN % cause}), PARTS[1],
+                                "exit 2: " + cause)
+
+    def test_a_check_that_does_not_know_jira_did_not_run(self):
+        old = ("import argparse\np = argparse.ArgumentParser()\nc = p.add_subparsers().add_parser('check')\n"
+               "c.add_argument('ticket')\nc.add_argument('table')\np.parse_args()\nprint('Failure-Modes: 0 listed')")
+        parts = self.jira(stubs={"failure_modes.py": old})
+        self.assert_only_failed(parts, PARTS[1], "exit 2: ")
+        self.assertNotIn("| FM1", parts[PARTS[1]])
+
+    def test_the_real_check_refuses_a_text_that_is_not_a_key(self):
+        stubs = {}
+        for name in ("failure_modes.py", "jira_ticket.py"):
+            with open(os.path.join(HERE, name), encoding="utf-8") as f:
+                stubs[name] = f.read()
+        for key in ("nope", "", "NFX-1; echo x"):
+            with self.subTest(key=key):
+                self.assert_only_failed(self.jira(key, stubs=stubs), PARTS[1],
+                                        "exit 2: Blocked: %r is not a Jira key" % key)
+        parts = self.block(args=["--jira=--help", "--table", self.table, "--comments", "none"], stubs=stubs)
+        self.assert_only_failed(parts, PARTS[1], "exit 2: Blocked: '--help' is not a Jira key")
 
 
 class RealScripts(Case):

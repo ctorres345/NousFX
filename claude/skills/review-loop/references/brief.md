@@ -3,9 +3,9 @@ Read this before each reviewer call that reviews the whole diff: every round, a 
 ## Run it
 After the test-fail check, the failure-mode check, the comment check and the ADR step have run, run from the repo:
 
-`python3 -B <this skill's folder>/scripts/brief_evidence.py --base <base hash> --ticket <ticket file> --table <draft> --comments <file>` (`python` on Windows)
+`python3 -B <this skill's folder>/scripts/brief_evidence.py --base <base hash> --jira <KEY> --table <draft> --comments <file>` (`python` on Windows)
 
-- `--ticket` and `--table` are the two files `failure_modes.py check` takes (`references/failure-modes.md`). With no ticket, leave both out: the part then says so.
+- `--jira <KEY>` is the key in the branch name, and `--table` the draft `failure_modes.py check` takes (`references/failure-modes.md`). When that check needed the file form (not macOS, no token, offline), pass `--ticket <ticket file>` in place of `--jira <KEY>`, never both. With no ticket, leave out all three: the part then says so.
 - `--comments` is a scratch file outside the repo, or the word `none` when you kept no flag and deleted no comment. It has two lines per comment:
 
 ```
@@ -23,7 +23,7 @@ Paste the block into the brief as printed. It has four parts: the test-fail verd
 | 1 | not ready: stderr names each flag with no reason and each `kept` entry that matches no flag now, or says that the deleted comments are not stated. Fix or justify the flag (`references/comments.md`), change a `kept` entry you deleted since to `deleted`, complete the file and run it again |
 | 2 | bad input: fix it and run it again |
 
-- Never write a part by hand, and never drop one that did not run. When you can fix the reason (a file you did not pass, a check you did not run), do that first.
+- Never write a part by hand, and never drop one that did not run. When you can fix the reason (a file you did not pass, a check you did not run, a Jira fetch that failed: save the ticket text and use `--ticket`), do that first.
 - The test-fail part reads the last `testfail.py run` and never starts one. After a round's fixes the tree is new, so it says `did not run` with that reason. That is fine: no extra run is needed for a later round.
 - If the script itself is missing or crashes, tell the reviewer "evidence block did not run: <reason>" and send the four parts as their references say.
 - The block is evidence, not rules. Add the rules of "What the reviewer gets" in `references/comments.md` and `references/adr.md`, and ask for the judgment that `references/failure-modes.md` and `references/testfail.md` describe.
