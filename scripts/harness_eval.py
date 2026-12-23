@@ -48,7 +48,7 @@ FIELDS = ("label", "harness", "task", "task_sha", "run", "model", "passed", "gat
 TOKEN_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
 AGENT_CAP_SUBTYPES = ("error_max_budget_usd", "error_max_turns")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-ACCEPT_SECONDS = 300
+HOST_SECONDS = 300
 PRIVATE = (".ssh", ".aws", ".gnupg", ".config", ".claude", ".agents", ".netrc", "Library/Keychains")
 GATE_FILE_GUARD = """import json, os, sys
 path = (json.load(sys.stdin).get("tool_input") or {}).get("file_path") or ""
@@ -75,7 +75,7 @@ def default_state():
 def plain_env():
     """The environment without Claude, API or git settings of this session or this machine, so runs do not depend on them."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "NOUSFX", "VIA_", "GIT_"))}
-    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
     return env
 
 
@@ -277,8 +277,15 @@ def make_repo(task, tmp, prefix):
     return repo
 
 
-def restore_git_config(repo, original):
+def git_state(repo):
+    """What `restore_git` puts back: the text of the config and the commit of origin/main."""
+    with open(os.path.join(repo, ".git", "config"), encoding="utf-8") as f:
+        return f.read(), run_git(repo, "rev-parse", "origin/main")
+
+
+def restore_git(repo, state):
     """Undo what the agent may have set in the copy's git config or hooks: git runs both, and the next git calls are ours.
+    origin/main goes back too: the gate runs the check command that it finds there.
     A second repo inside the copy has a config of its own that git runs too, so it is refused."""
     folder = os.path.join(repo, ".git")
     if os.path.islink(folder) or not os.path.isdir(folder):
@@ -295,7 +302,12 @@ def restore_git_config(repo, original):
         elif os.path.lexists(path):
             os.remove(path)
     with open(os.path.join(folder, "config"), "w", encoding="utf-8") as f:
-        f.write(original)
+        f.write(state[0])
+    try:
+        run_git(repo, "update-ref", "--no-deref", "refs/remotes/origin/main", state[1])
+        run_git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    except EvalError as e:
+        raise BadCopy(str(e))
 
 
 def run_settings(home):
@@ -317,7 +329,28 @@ def claude_command(task, home, model, budget):
             "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home))]
 
 
-LIVE = set()
+class Live:
+    """The commands in progress. After `stop` none can start, so an interrupted eval leaves nothing running."""
+
+    def __init__(self):
+        self.pids, self.lock, self.stopped = set(), threading.Lock(), False
+
+    def start(self, cmd, **kw):
+        with self.lock:
+            if self.stopped:
+                raise EvalError("interrupted")
+            p = subprocess.Popen(cmd, **kw)
+            self.pids.add(p.pid)
+            return p
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            for pid in self.pids:
+                kill_tree(pid)
+
+
+LIVE = Live()
 
 
 def kill_tree(pid):
@@ -336,9 +369,8 @@ def kill_tree(pid):
 
 def run_capped(cmd, timeout, **kw):
     """(exit code, stdout, stderr), or None when the command ran past `timeout`; all it started is killed then."""
-    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         errors="replace", start_new_session=True, **kw)
-    LIVE.add(p.pid)
+    p = LIVE.start(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                   errors="replace", start_new_session=True, **kw)
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -347,7 +379,7 @@ def run_capped(cmd, timeout, **kw):
             p.communicate(timeout=10)
         return None
     finally:
-        LIVE.discard(p.pid)
+        LIVE.pids.discard(p.pid)
     return p.returncode, out, err
 
 
@@ -388,28 +420,37 @@ def review_rounds(home, session):
 
 
 def gate_result(home, repo, tmp):
-    """allow or block: what the version's own gate says to a PR whose body holds the lines `attest` prints."""
+    """allow or block: what the version's own gate says to a PR whose body holds the lines `attest` prints. It is contained,
+    since `attest` can run the project's check command."""
     gate = [sys.executable, "-B", os.path.join(home, ".claude", "hooks", "review-gate.py")]
-    env = clean_env(home)
-    attest = subprocess.run(gate + ["attest"], cwd=repo, env=env, capture_output=True, text=True)
+    readable = [os.path.join(home, ".claude", "hooks"), os.path.join(home, ".claude", "skills"),
+                os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "local.toml")]
+
+    def ask(*args):
+        ended = run_capped(contained(gate + list(args), tmp, readable), HOST_SECONDS, cwd=repo, env=dict(clean_env(home), TMPDIR=tmp))
+        if ended is None:
+            raise BadCopy("the gate did not answer in time")
+        return ended
+
+    code, lines, _ = ask("attest")
     body = os.path.join(tmp, "body.md")
     with open(body, "w", encoding="utf-8") as f:
-        f.write("Eval\n\n" + (attest.stdout if attest.returncode == 0 else ""))
-    r = subprocess.run(gate + ["check", "--cwd", repo, "--command", "gh pr create --title Eval --body-file " + shlex.quote(body)],
-                       cwd=repo, env=env, capture_output=True, text=True)
-    if r.returncode not in (0, 2):
-        raise EvalError("the gate exited %s: %s" % (r.returncode, r.stderr.strip()[-300:]))
-    return ("allow" if r.returncode == 0 else "block"), r.stderr.strip()
+        f.write("Eval\n\n" + (lines if code == 0 else ""))
+    code, _, why = ask("check", "--cwd", repo, "--command", "gh pr create --title Eval --body-file " + shlex.quote(body))
+    if code not in (0, 2):
+        raise EvalError("the gate exited %s: %s" % (code, why.strip()[-300:]))
+    return ("allow" if code == 0 else "block"), why.strip()
 
 
-def contained(words, tmp):
-    """The command with no network, no writes outside `tmp` and no reads of private folders, where macOS can do that: an
-    acceptance command may run code the agent wrote."""
+def contained(words, tmp, readable=()):
+    """The command with no network, no writes outside `tmp` and no reads of private folders except `readable`, where
+    macOS can do that: it may run code the agent wrote."""
     if not os.path.exists(SANDBOX_EXEC):
         return words
     private = " ".join("(subpath %s)" % json.dumps(os.path.join(os.path.realpath(nousfx_sync.user_home()), p)) for p in PRIVATE)
     profile = ('(version 1)(allow default)(deny network*)(deny file-read-data %s)(deny file-write*)'
                '(allow file-write* (subpath "/dev") (subpath (param "TMP")))' % private)
+    profile += "".join("(allow file-read-data (subpath %s))" % json.dumps(os.path.realpath(p)) for p in readable)
     return [SANDBOX_EXEC, "-D", "TMP=" + tmp, "-p", profile, *words]
 
 
@@ -423,7 +464,7 @@ def accept_env(tmp):
 def accept(task, repo):
     tmp = os.path.dirname(repo)
     words = [w.replace("{task_dir}", task["dir"]).replace("{repo}", repo) for w in shlex.split(task["accept"])]
-    ended = run_capped(contained(words, tmp), ACCEPT_SECONDS, cwd=tmp, env=accept_env(tmp))
+    ended = run_capped(contained(words, tmp), HOST_SECONDS, cwd=tmp, env=accept_env(tmp))
     if ended is None:
         return False, "the acceptance command timed out"
     code, out, err = ended
@@ -453,14 +494,13 @@ def run_task(task, n, args, home, sha, prefix, logs):
     with tempfile.TemporaryDirectory(prefix="harness-eval-") as tmp:
         tmp = os.path.realpath(tmp)
         repo = make_repo(task, tmp, prefix)
-        with open(os.path.join(repo, ".git", "config"), encoding="utf-8") as f:
-            git_config = f.read()
+        state = git_state(repo)
         start = time.monotonic()
         data, note = run_claude(claude_command(task, home, args.model, args.budget), repo, clean_env(home), args.timeout)
         seconds = round(time.monotonic() - start)
         gate, gate_why, diff = "", "", ""
         try:
-            restore_git_config(repo, git_config)
+            restore_git(repo, state)
             gate, gate_why = gate_result(home, repo, tmp)
             diff = changes(repo)
             ok, why = accept(task, repo)
@@ -544,6 +584,7 @@ def run_all(todo, args, home, sha, prefix, logs, out):
     after one, no new run starts, since a limit or a lost sign-in would burn every run that follows. Ctrl-C counts as one, and
     ends the runs in progress too."""
     lock, errors = threading.Lock(), []
+    LIVE.stopped = False
 
     def one(item):
         task, n = item
@@ -569,8 +610,7 @@ def run_all(todo, args, home, sha, prefix, logs, out):
             list(pool.map(one, todo))
         except KeyboardInterrupt:
             errors.insert(0, "interrupted")
-            for pid in list(LIVE):
-                kill_tree(pid)
+            LIVE.stop()
     return errors[0] if errors else None
 
 
@@ -645,6 +685,8 @@ def cmd_compare(args):
     diffs = differences(sa, sb)
     print("Beyond the expected spread:\n" + "\n".join("- " + d for d in diffs) if diffs
           else "No difference beyond the expected spread.")
+    if {(r["task"], r["task_sha"]) for r in a} - {(t["id"], t["sha"]) for t in load_tasks(os.path.join(EVALS, "tasks"))}:
+        print("Note: a task changed since these runs. They compare with each other, not with new runs.")
     versions = sorted({r["claude_version"] for r in a + b})
     if len(versions) > 1:
         print("Note: these runs used different versions of Claude Code (%s), which can explain a difference too." % ", ".join(versions))

@@ -36,6 +36,7 @@ if args[:2] == ["auth", "status"]:
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps({"args": args, "cwd": os.getcwd(), "env": dict(os.environ)}) + "\n")
 mode = os.environ.get("FAKE_MODE", "good")
+if mode == "budget" and args[args.index("--max-budget-usd") + 1] != "3.0": sys.exit("no cost cap")
 if mode == "hang":
     time.sleep(60)
 if mode == "garbage":
@@ -180,6 +181,8 @@ class RunTest(Base):
         cfg = json.loads(call["args"][call["args"].index("--settings") + 1])
         self.assertTrue(cfg["sandbox"]["enabled"] and cfg["sandbox"]["failIfUnavailable"])
         self.assertFalse(cfg["sandbox"]["allowUnsandboxedCommands"])
+        live = os.path.join(he.nousfx_sync.user_home(), ".claude")
+        self.assertLessEqual({"Read(/%s/**)" % live, "WebFetch", "WebSearch"}, set(cfg["permissions"]["deny"]))
         self.assertIn(os.path.join(he.nousfx_sync.user_home(), ".claude"), cfg["sandbox"]["filesystem"]["denyRead"])
 
     def test_no_run_starts_at_the_weekly_stop_or_signed_out(self):
@@ -222,10 +225,39 @@ class RunTest(Base):
         self.assertEqual((self.csv("h")[0]["passed"], self.csv("h")[0]["note"]), ("0", "timeout"))
 
     def test_what_the_agent_broke_is_a_fail_and_not_an_outage(self):
-        for mode in ("nested", "latin1", "no-origin"):
+        self.env(FAKE_MODE="no-origin")
+        self.assertEqual(self.run_eval("--runs", "1", label="o")[0], 0)
+        self.assertEqual(self.csv("o")[0]["passed"], "1", "origin/main was not put back")
+        for mode in ("nested", "latin1"):
             self.env(FAKE_MODE=mode)
             self.assertEqual(self.run_eval("--runs", "1", label=mode)[0], 0, mode)
             self.assertEqual(self.csv(mode)[0]["passed"], "0", mode)
+
+    def test_the_gate_cannot_run_a_command_the_agent_planted(self):
+        self.load("a", "", self.home, "")
+        repo = he.make_repo(he.load_tasks(os.path.join(he.EVALS, "tasks"), ["web-title"])[0], self.tmp, "p")
+        state, base = he.git_state(repo), he.run_git(repo, "rev-parse", "origin/main")
+        he.run_git(repo, "commit", "-q", "--allow-empty", "-m", "EVAL-1: planted")
+        he.run_git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        he.run_git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/p/EVAL-1")
+        he.restore_git(repo, state)
+        self.assertEqual([he.run_git(repo, "rev-parse", r) for r in ("origin/main", "origin/HEAD")], [base, base])
+        gate = os.path.join(self.home, ".claude", "hooks", "review-gate.py")
+        put(gate, "import time; time.sleep(60)")
+        with mock.patch.object(he, "HOST_SECONDS", 1), self.assertRaises(he.BadCopy):
+            he.gate_result(self.home, repo, self.tmp)
+        if os.path.exists(he.SANDBOX_EXEC):
+            run = os.path.join(self.tmp, "run")
+            os.makedirs(run)
+            put(gate, "import sys\ntry: open(r'%s', 'w')\nexcept OSError: sys.exit(2)" % os.path.join(self.tmp, "outside"))
+            self.assertEqual(he.gate_result(self.home, repo, run)[0], "block")
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, "outside")))
+
+    def test_nothing_starts_after_a_stop(self):
+        with mock.patch.object(he, "LIVE", he.Live()):
+            he.LIVE.stop()
+            with self.assertRaises(he.EvalError):
+                he.run_capped(["true"], 5)
 
     def test_ctrl_c_ends_the_runs_in_progress(self):
         self.env(FAKE_MODE="hang")
@@ -242,7 +274,7 @@ class RunTest(Base):
         self.assertEqual(code, 1)
         self.assertIn("interrupted", out)
         self.assertLess(time.monotonic() - start, 30)
-        self.assertEqual(he.LIVE, set())
+        self.assertEqual(he.LIVE.pids, set())
 
     def test_a_second_eval_in_the_same_home_is_refused(self):
         with he.home_lock(self.state):
@@ -487,7 +519,7 @@ class TaskTest(Base):
                 "start_new_session=True); "
                 "open(r'%s', 'w').write(str(p.pid)); p.wait()" % pid)
         task = {"id": "t", "dir": "", "accept": he.shlex.join([sys.executable, "-c", code])}
-        with mock.patch.object(he, "ACCEPT_SECONDS", 2):
+        with mock.patch.object(he, "HOST_SECONDS", 2):
             self.assertEqual(he.accept(task, os.path.join(self.tmp, "repo")), (False, "the acceptance command timed out"))
         with open(pid) as f:
             state = subprocess.run(["ps", "-o", "stat=", "-p", f.read()], capture_output=True, text=True).stdout.strip()
@@ -496,24 +528,31 @@ class TaskTest(Base):
     def test_git_settings_of_the_agent_do_not_run_on_the_host(self):
         ran = os.path.join(self.tmp, "ran")
         repo = shutil.copytree(self.repos["web-title"], os.path.join(self.tmp, "repo"))
-        with open(os.path.join(repo, ".git", "config")) as f:
-            original = f.read()
-        evil = original + "[core]\n\tfsmonitor = touch '%s'\n" % ran
+        original = he.git_state(repo)
+        evil = original[0] + "[core]\n\tfsmonitor = touch '%s'\n" % ran
         put(os.path.join(repo, ".git", "config"), evil)
         he.run_git(repo, "status")
         self.assertTrue(os.path.exists(ran), "the attack does not work, so this test proves nothing")
         os.remove(ran)
-        he.restore_git_config(repo, original)
+        put(os.path.join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\ntouch '%s'\n" % ran)
+        os.chmod(os.path.join(repo, ".git", "hooks", "post-checkout"), 0o755)
+        put(os.path.join(repo, ".git", "config.worktree"), evil)
+        os.makedirs(os.path.join(self.tmp, "common"))
+        put(os.path.join(repo, ".git", "commondir"), os.path.join(self.tmp, "common"))
+        he.restore_git(repo, original)
+        for name in ("hooks", "config.worktree", "commondir"):
+            self.assertFalse(os.path.lexists(os.path.join(repo, ".git", name)), name)
+        he.run_git(repo, "checkout", "-q", "main")
         he.run_git(repo, "status")
         self.assertFalse(os.path.exists(ran))
         os.rename(os.path.join(repo, ".git"), os.path.join(repo, "moved"))
         put(os.path.join(repo, ".git"), "gitdir: moved\n")
         with self.assertRaises(he.BadCopy):
-            he.restore_git_config(repo, original)
+            he.restore_git(repo, original)
         repo = shutil.copytree(self.repos["web-title"], os.path.join(self.tmp, "repo2"))
         he.run_git(self.tmp, "init", "-q", os.path.join(repo, "a", "nested"))
         with self.assertRaises(he.BadCopy):
-            he.restore_git_config(repo, original)
+            he.restore_git(repo, original)
 
     @unittest.skipUnless(os.path.exists(he.SANDBOX_EXEC), "needs macOS sandbox-exec")
     def test_an_acceptance_command_is_contained(self):
