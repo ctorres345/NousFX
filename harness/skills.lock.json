@@ -19,10 +19,10 @@
       "sha256": "516f7650d0077f3f473aa21f3cdda6d7525c06c1163dfd7ce152405a8bac52e5"
     },
     "break-ui": {
-      "commit": "1251a9da920a3bb161f5210fa812c0d5e3405712",
+      "commit": "82d613b20ae1ef6e8c1951232d8f8edabf784f95",
       "path": "skills/break-ui",
       "repo": "https://github.com/emilkowalski/skills",
-      "sha256": "f089f3663e197fb4e106249df70e815a96e3236520a2e1c0919d1694816baca8"
+      "sha256": "90992bd71726c52f6c5e06291c8784c13e52f048519b82666fe1350b6b233767"
     },
     "code-review": {
       "commit": "1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
@@ -55,10 +55,10 @@
       "sha256": "954c391ab845f97ce160c04c3944d6c6da3c7ad0385970353b314ee2a3aabea2"
     },
     "emil-design-eng": {
-      "commit": "1251a9da920a3bb161f5210fa812c0d5e3405712",
+      "commit": "82d613b20ae1ef6e8c1951232d8f8edabf784f95",
       "path": "skills/emil-design-eng",
       "repo": "https://github.com/emilkowalski/skills",
-      "sha256": "e1b377ccde1d32743d1d3f7d8626629deb8055c9114d180c184697928cc66cc6"
+      "sha256": "04a0079d8c7ffa2223872da7ec4422608ceefa5e07b714355ed9b7000c028b3d"
     },
     "git-guardrails-claude-code": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
@@ -223,10 +223,10 @@
       "sha256": "4342a07c9ebe0696713ec93a883c46e56503a587a34d824fabab5ca61e3bdfbb"
     },
     "ui-ux-pro-max": {
-      "commit": "9ea32acb021f2a8cc1389cc941f9219c75d16e8e",
+      "commit": "d18aea91eae076fc7259ac546a4774b6c2f25752",
       "path": ".claude/skills/ui-ux-pro-max",
       "repo": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
-      "sha256": "cceeda6d2cd62738e559916bb11f047b11a8e7fdf40b10530070db359e6cc35a"
+      "sha256": "4e96bfa8a5bf13cc1899ac9b9bbfb949d0144cec1ff7ab466b8b90f31587ad41"
     },
     "wait-what": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
@@ -253,10 +253,10 @@
       "sha256": "08ebb4c1058bfc03cf75cce43c11291868d73c2b2371eaebed219d8ce45acd57"
     },
     "write-swift": {
-      "commit": "1251a9da920a3bb161f5210fa812c0d5e3405712",
+      "commit": "82d613b20ae1ef6e8c1951232d8f8edabf784f95",
       "path": "skills/write-swift",
       "repo": "https://github.com/emilkowalski/skills",
-      "sha256": "8e4baab8638930f60e44545f9cc2ec61b0ee18b1b9b18aafe29ebc0bdd6972b8"
+      "sha256": "749d1f94b66456cf3e985fe01a75afd70cceb238872a0eccc6ae25104ea9234a"
     },
     "writing-for-agents": {
       "commit": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
