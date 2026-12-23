@@ -174,7 +174,11 @@ class FindingLog(unittest.TestCase):
 class ProofCheck(unittest.TestCase):
     def test_reviewer_checks_each_proof(self):
         self.assertIn("a proof that cannot fail", SKILL)
-        self.assertIn("`manual:` proofs are exempt", SKILL)
+
+    def test_guard_proofs_are_exempt_unless_they_are_the_only_command_proofs(self):
+        step = section(SKILL, "Loop (hard cap: the tier's rounds)").split("\n3. ", 1)[0].split("\n2. ", 1)[1]
+        self.assertIn("`manual:` and `guard:` proofs are exempt, but a ticket whose only command proofs are guards "
+                      "is a `med`", step)
 
 
 class FinalReport(unittest.TestCase):

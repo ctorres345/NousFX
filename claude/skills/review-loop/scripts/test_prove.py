@@ -22,6 +22,7 @@ GATE = os.path.join(HERE, "..", "..", "..", "hooks", "review-gate.py")
 sys.dont_write_bytecode = True
 
 LINE = re.compile(r"^AC-Proof: (\d+)/(\d+) manual:(\d+) ([0-9a-f]{40,64}) ([0-9a-f]{64})$", re.M)
+GUARD_LINE = re.compile(r"^AC-Proof: (\d+)/(\d+) guard:(\d+) manual:(\d+) ([0-9a-f]{40,64}) ([0-9a-f]{64})$", re.M)
 
 
 class Base(unittest.TestCase):
@@ -562,7 +563,7 @@ class Guard(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("2/2 proofs passed", r.stdout)
         a = self.prove("attest", path)
-        self.assertEqual(LINE.search(a.stdout).group(1, 2), ("2", "2"))
+        self.assertEqual(GUARD_LINE.search(a.stdout).group(1, 2), ("2", "2"))
 
     def test_a_failing_guard_fails_run(self):
         r = self.prove("run", self.write_list(ac("`true`", "guard: `false`")))
@@ -570,7 +571,9 @@ class Guard(Base):
         self.assertFalse(os.path.exists(self.stamp_path()))
 
     def test_a_guard_only_list_has_something_to_run(self):
-        self.assertEqual(self.prove("run", self.write_list(ac("guard: `true`"))).returncode, 0)
+        path = self.write_list(ac("guard: `true`"))
+        self.assertEqual(self.prove("run", path).returncode, 0)
+        self.assertEqual(GUARD_LINE.search(self.prove("attest", path).stdout).group(1, 2, 3, 4), ("1", "1", "1", "0"))
 
     def test_guard_empty_is_refused_naming_the_form(self):
         for bad in ("guard:", "guard:   ", "guard: true", "guard: ``"):
@@ -640,6 +643,28 @@ class Attest(Base):
         self.assertEqual(m.group(1, 2, 3), ("1", "1", "2"))
         self.assertIn("manual: check on a device", r.stdout)
         self.assertIn("manual: open the app", r.stdout)
+
+    def test_attest_guard_count_is_printed_apart(self):
+        path = self.run_ok(ac("`true`", "guard: `test -f a.txt`", "manual: look", "guard: `test -d .git`"))
+        r = self.prove("attest", path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = GUARD_LINE.search(r.stdout)
+        self.assertIsNotNone(m, r.stdout)
+        self.assertEqual(m.group(1, 2, 3, 4), ("3", "3", "2", "1"))
+        self.assertIn("  proof: true\n  guard: test -f a.txt\n  guard: test -d .git\n  manual: look (not run)\n", r.stdout)
+
+    def test_attest_guard_text_is_covered_by_the_sha(self):
+        shas = set()
+        for proof in ("guard: `true`", "guard: `test -f a.txt`", "`true`"):
+            out = self.prove("attest", self.run_ok(ac("`test -d .git`", proof))).stdout
+            shas.add((GUARD_LINE if proof.startswith("guard:") else LINE).search(out).groups()[-1])
+        self.assertEqual(len(shas), 3)
+        path = self.run_ok(ac("`true`", "guard: `true`"))
+        with open(path, "w") as f:
+            f.write(ac("`true`", "guard: `test -f a.txt`"))
+        r = self.prove("attest", path)
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("AC-Proof", r.stdout)
 
     def test_a_manual_proof_with_a_backup_prints_both(self):
         path = self.run_ok(ac("`true`", "manual: make one image with agy Backup: the recorded run in shots/x.png",
