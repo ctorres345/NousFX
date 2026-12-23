@@ -70,6 +70,13 @@ class AdrStep(unittest.TestCase):
         self.assertIn("Accepted ADRs: 1", out)
         self.assertIn("Next free ADR number: 0004", out)
 
+    def test_accepted_prints_only_the_accepted_list(self):
+        self.decide("BUILDER-NOTE", "--adr", "BUILDER-TITLE")
+        self.write_adr("0001-a.md", adr("accepted", "A", "Body (NFX-1)."))
+        self.write_adr("0002-b.md", adr("proposed", "B", "Body (NFX-2)."))
+        self.assertIn("BUILDER-NOTE", self.step())
+        self.assertEqual(self.step("--accepted"), "Accepted ADRs: 1\n- ADR-0001 A: Body (NFX-1).\n")
+
     def test_no_adr_folder_says_so_and_goes_on(self):
         os.rmdir(self.adr_dir)
         out = self.step()

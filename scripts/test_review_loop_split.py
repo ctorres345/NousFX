@@ -219,6 +219,18 @@ class ReviewLoopSplit(unittest.TestCase):
             self.assertIn(word, ref)
         self.assertTrue(os.path.isfile(os.path.join(LOOP_DIR, "scripts", "failure_modes.py")))
 
+    def test_brief_evidence(self):
+        # NFX-328: the main session pastes one script's block, so no brief misses a part.
+        step2 = read("SKILL.md").split("\n2. ")[1].split("\n3. ")[0]
+        self.assertIn("Paste the output of `scripts/brief_evidence.py` (`references/brief.md`).", step2)
+        ref = read("references", "brief.md")
+        self.assertTrue(ref.startswith("Read this before each reviewer call that reviews the whole diff"))
+        for word in ("scripts/brief_evidence.py --base <base hash>", "as printed", "did not run: <reason>",
+                     "only the flags left after Step 0, each with its reason", "\"What the reviewer gets\"",
+                     "The delta round does not use it", "Never write a part by hand", "reviewers stop at 20 turns"):
+            self.assertIn(word, ref)
+        self.assertTrue(os.path.isfile(os.path.join(LOOP_DIR, "scripts", "brief_evidence.py")))
+
     def test_planning_reaches_the_failure_mode_table(self):
         # NFX-201: review-loop loads after the code, so the ticket template and the implementer point at the plan step.
         for parts, phrase in ((("docs", "agents", "ticket-template.md"), "`failure_modes.py list`"),
