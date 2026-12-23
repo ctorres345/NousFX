@@ -253,6 +253,22 @@ class RunTest(Base):
             self.assertEqual(he.gate_result(self.home, repo, run)[0], "block")
             self.assertFalse(os.path.exists(os.path.join(self.tmp, "outside")))
 
+    @unittest.skipUnless(os.path.exists(he.SANDBOX_EXEC), "needs sandbox-exec")
+    def test_the_contained_gate_reads_its_skills_and_nothing_else_private(self):
+        self.load("a", "", self.home, "")
+        repo = he.make_repo(he.load_tasks(os.path.join(he.EVALS, "tasks"), ["web-title"])[0], self.tmp, "p")
+        tool = os.path.join(self.state, "versions", "v", "skills", "s", "tool.py")
+        os.makedirs(os.path.dirname(tool))
+        put(tool)
+        for at, target in ((".agents", os.path.dirname(tool)), (".claude", os.path.join(self.home, ".agents", "skills", "s"))):
+            os.makedirs(os.path.join(self.home, at, "skills"))
+            os.symlink(target, os.path.join(self.home, at, "skills", "s"))
+        gate = "import sys\ntry: open(r'%s').read()\nexcept OSError: sys.exit(2)"
+        for path, answer in ((os.path.join(self.home, ".claude", "skills", "s", "tool.py"), "allow"), (self.signed, "block")):
+            put(os.path.join(self.home, ".claude", "hooks", "review-gate.py"), gate % path)
+            with mock.patch.object(he, "PRIVATE", ("state",)), mock.patch.object(he.nousfx_sync, "user_home", lambda: self.tmp):
+                self.assertEqual(he.gate_result(self.home, repo, self.tmp)[0], answer, path)
+
     def test_nothing_starts_after_a_stop(self):
         with mock.patch.object(he, "LIVE", he.Live()):
             he.LIVE.stop()

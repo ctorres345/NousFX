@@ -421,9 +421,11 @@ def review_rounds(home, session):
 
 def gate_result(home, repo, tmp):
     """allow or block: what the version's own gate says to a PR whose body holds the lines `attest` prints. It is contained,
-    since `attest` can run the project's check command."""
+    since `attest` can run the project's check command. The skills in the home are links into the unpacked versions, so it may
+    read those too."""
     gate = [sys.executable, "-B", os.path.join(home, ".claude", "hooks", "review-gate.py")]
     readable = [os.path.join(home, ".claude", "hooks"), os.path.join(home, ".claude", "skills"),
+                os.path.join(home, ".agents", "skills"), os.path.join(os.path.dirname(home), "versions"),
                 os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "local.toml")]
 
     def ask(*args):
