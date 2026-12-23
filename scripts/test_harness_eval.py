@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import signal
 import threading
 import time
 import unittest
@@ -34,7 +35,7 @@ if args[:1] == ["--version"]:
 if args[:2] == ["auth", "status"]:
     print(json.dumps({"loggedIn": os.path.exists(os.path.join(config, "signed-in"))})); sys.exit()
 with open(os.environ["FAKE_LOG"], "a") as f:
-    f.write(json.dumps({"args": args, "cwd": os.getcwd(), "env": dict(os.environ)}) + "\n")
+    f.write(json.dumps({"args": args, "cwd": os.getcwd(), "pid": os.getpid(), "env": dict(os.environ)}) + "\n")
 mode = os.environ.get("FAKE_MODE", "good")
 if mode == "budget" and args[args.index("--max-budget-usd") + 1] != "3.0": sys.exit("no cost cap")
 if mode == "hang":
@@ -275,22 +276,68 @@ class RunTest(Base):
             with self.assertRaises(he.EvalError):
                 he.run_capped(["true"], 5)
 
-    def test_ctrl_c_ends_the_runs_in_progress(self):
+    def alive(self, pid):
+        """Whether the process still runs a second from now; a killed one can take a moment to go."""
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def test_ctrl_c_or_a_kill_ends_all_runs_in_progress(self):
         self.env(FAKE_MODE="hang")
         real = he.concurrent.futures.ThreadPoolExecutor.map
 
-        def interrupted(pool, one, todo):
-            list(real(pool, lambda x: pool.submit(one, x), todo))
-            while not self.calls():
-                time.sleep(0.05)
+        def by_hand():
             raise KeyboardInterrupt
-        start = time.monotonic()
-        with mock.patch.object(he.concurrent.futures.ThreadPoolExecutor, "map", interrupted):
-            code, out = self.run_eval("--runs", "1")
-        self.assertEqual(code, 1)
-        self.assertIn("interrupted", out)
-        self.assertLess(time.monotonic() - start, 30)
-        self.assertEqual(he.LIVE.pids, set())
+        for name, end in (("ctrl-c", by_hand), ("term", lambda: os.kill(os.getpid(), signal.SIGTERM)),
+                          ("hup", lambda: os.kill(os.getpid(), signal.SIGHUP))):
+            put(self.log)
+
+            def interrupted(pool, one, todo):
+                list(real(pool, lambda x: pool.submit(one, x), todo))
+                while True:
+                    with open(self.log) as f:
+                        if f.read().count("\n") == 3:
+                            break
+                    time.sleep(0.05)
+                end()
+                time.sleep(5)
+            start = time.monotonic()
+            with mock.patch.object(he.concurrent.futures.ThreadPoolExecutor, "map", interrupted):
+                code, out = self.run_eval("--runs", "3", label=name)
+            self.assertEqual(code, 1, name)
+            self.assertIn("interrupted", out)
+            self.assertLess(time.monotonic() - start, 30)
+            self.assertEqual([c["pid"] for c in self.calls() if self.alive(c["pid"])], [], name)
+            self.assertEqual(he.LIVE.pids, set())
+
+    def test_a_process_the_agent_left_cannot_change_what_is_scored(self):
+        code, out, _ = he.run_capped(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], 10)
+        self.assertFalse(self.alive(int(out)))
+        seen = []
+
+        def restore(repo, state, real=he.restore_git):
+            seen.append((repo, os.path.exists(self.calls()[0]["cwd"])))
+            real(repo, state)
+        with mock.patch.object(he, "restore_git", restore):
+            self.assertEqual(self.run_eval("--runs", "1")[0], 0)
+        self.assertNotEqual(seen[0][0], self.calls()[0]["cwd"])
+        self.assertFalse(seen[0][1], "the agent's folder is still there while its work is scored")
+        self.assertEqual(self.csv("x")[0]["passed"], "1")
+
+    @unittest.skipUnless(os.path.exists(he.SANDBOX_EXEC), "needs sandbox-exec")
+    def test_the_log_of_the_changes_is_contained(self):
+        run = os.path.join(self.tmp, "run")
+        os.makedirs(run)
+        repo = he.make_repo(he.load_tasks(os.path.join(he.EVALS, "tasks"), ["web-title"])[0], run, "p")
+        ran = os.path.join(self.tmp, "ran")
+        he.run_git(repo, "config", "core.fsmonitor", "touch '%s'; false" % ran)
+        put(os.path.join(repo, "new.txt"))
+        self.assertIn("new.txt", he.changes(repo, run))
+        self.assertFalse(os.path.exists(ran))
 
     def test_a_second_eval_in_the_same_home_is_refused(self):
         with he.home_lock(self.state):

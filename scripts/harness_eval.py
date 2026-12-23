@@ -343,6 +343,13 @@ class Live:
             self.pids.add(p.pid)
             return p
 
+    def ended(self, p):
+        """What the command left behind in its process group ends with it."""
+        with self.lock:
+            self.pids.discard(p.pid)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, signal.SIGKILL)
+
     def stop(self):
         with self.lock:
             self.stopped = True
@@ -379,7 +386,7 @@ def run_capped(cmd, timeout, **kw):
             p.communicate(timeout=10)
         return None
     finally:
-        LIVE.pids.discard(p.pid)
+        LIVE.ended(p)
     return p.returncode, out, err
 
 
@@ -484,12 +491,34 @@ def check_tools(tasks):
         raise EvalError("the acceptance sandbox does not start: %s" % r.stderr.strip()[:300])
 
 
-def changes(repo):
+def changes(repo, tmp):
     """What the agent did, for the log. The agent can break this too, and then the log says so."""
+    out = []
+    for words in (["log", "-p", "origin/main..HEAD"], ["status", "--short"]):
+        ended = run_capped(contained(["git", "-C", repo, *words], tmp), HOST_SECONDS, env=plain_env())
+        out.append("git %s timed out" % words[0] if ended is None else ended[1] + ended[2])
+    return "\n".join(out)
+
+
+def take_away(repo, tmp):
+    """Move the copy out of the only folder the agent's sandbox can write to, so a process it left cannot change what is scored."""
+    os.makedirs(os.path.join(tmp, "scored"))
+    moved = os.path.join(tmp, "scored", "repo")
+    os.rename(repo, moved)
+    return moved
+
+
+@contextlib.contextmanager
+def ending_like_ctrl_c():
+    """A closed terminal or a `kill` stops the runs too: each claude has a session of its own and would go on without a cap."""
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    before = {s: signal.signal(s, interrupt) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        return run_git(repo, "log", "-p", "origin/main..HEAD") + "\n" + run_git(repo, "status", "--short")
-    except EvalError as e:
-        return str(e)
+        yield
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
 
 
 def run_task(task, n, args, home, sha, prefix, logs):
@@ -501,10 +530,11 @@ def run_task(task, n, args, home, sha, prefix, logs):
         data, note = run_claude(claude_command(task, home, args.model, args.budget), repo, clean_env(home), args.timeout)
         seconds = round(time.monotonic() - start)
         gate, gate_why, diff = "", "", ""
+        repo = take_away(repo, tmp)
         try:
             restore_git(repo, state)
             gate, gate_why = gate_result(home, repo, tmp)
-            diff = changes(repo)
+            diff = changes(repo, tmp)
             ok, why = accept(task, repo)
         except BadCopy as e:
             ok, why = False, str(e)
@@ -573,7 +603,8 @@ def cmd_run(args):
         os.makedirs(os.path.dirname(out), exist_ok=True)
         todo = [(t, n) for n in range(1, args.runs + 1) for t in tasks if (t["id"], n) not in done]
         print("%s: harness %s, %d run(s) to do, %d kept" % (args.label, sha[:9], len(todo), len(done)), flush=True)
-        failed = run_all(todo, args, home, sha, prefix, logs, out)
+        with ending_like_ctrl_c():
+            failed = run_all(todo, args, home, sha, prefix, logs, out)
     if failed:
         print("stopped: %s\nFinished runs are kept in %s; fix the cause and rerun with --resume" % (failed, out), file=sys.stderr)
         return 1
