@@ -211,7 +211,8 @@ claude/skills/*, plugins/via/skills/via   sources
 <state home>/skills-manifest.json         every link sync made
 ```
 
-- Sync owns only what the manifest lists. It never deletes or overwrites anything else.
+- Sync owns only what the manifest lists. It never deletes or overwrites anything else, with one exception: a link that only sync can have made, below.
+- A link that is missing from the manifest but points to `<state home>/outside-skills/<its own name>-<12 characters>` is taken back (NFX-351). So is a link in `~/.claude/skills` or the agy skills folder that points to such a link in `~/.agents/skills`. Sync relinks it when the pin changed, unlinks it when the skill left the lock, and otherwise only records it (`skill record: PATH`, which `--check` counts as drift). It looks in all three folders whatever `--tools` says. Project syncs before NFX-351 emptied the manifest, and this repairs it. A link to an `.edited-*` copy or under another name is not taken back.
 - A folder of the same name that is not in the manifest is a collision. Sync reports it and skips that skill. I re-run with `--yes-replace NAME` once I have looked at it; the old folder is backed up first.
 - Removing a skill from the repo removes only its manifest-owned link.
 - `--check` exits 1 on a collision, a broken link or a missing link. `--dry-run` and `--restore` cover the links, the manifest and the moved folders.
@@ -332,7 +333,7 @@ harness/AGENTS.md + agy.overlay.md + local.md + local.agy.md
 
 ## Project mode
 
-`--project DIR` sets up one repo for every tool. It never touches my home folder's rules, skills or settings.
+`--project DIR` sets up one repo for every tool. It never touches my home folder's rules, skills or settings, or the record of the skill links (`skills-manifest.json`).
 
 | File in the repo | What sync does |
 |---|---|
