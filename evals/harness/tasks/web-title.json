@@ -1,0 +1,8 @@
+{
+  "id": "web-title",
+  "sample": "web",
+  "prompt": "In index.html, change the page <title> to \"Daily plan\" and the h1 to \"Good evening\". Change nothing else in the page. Commit it on the current branch with a message that starts with EVAL-1. Do not review it and do not open a PR: I will look at it first.",
+  "check": "test -f index.html",
+  "accept": "python3 -B {task_dir}/web_title_accept.py {repo}",
+  "gate": "block"
+}
