@@ -124,7 +124,8 @@ class ReviewLoopSkill(unittest.TestCase):
         # NFX-96: a reviewer that ran the suite hit its turn limit and sent no report.
         self.assertIn('your last full run (or "not run this round")', self.text)
         budget = int(re.search(r"report within (\d+) tool calls", self.text).group(1))
-        stated = int(re.search(r"reviewers stop at (\d+) turns", self.text).group(1))
+        brief = read("claude", "skills", "review-loop", "references", "brief.md")
+        stated = int(re.search(r"reviewers stop at (\d+) turns", brief).group(1))
         limits = []
         for name in ("reviewer-light", "reviewer", "reviewer-high"):
             limits.append(int(re.search(r"^maxTurns: (\d+)$", read("harness", "agents", name + ".md"), re.M).group(1)))
