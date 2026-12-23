@@ -87,11 +87,13 @@ class FirstRun(Base):
             self.assertTrue(os.path.exists(os.path.join(self.home, ".claude", "hooks", name)), name)
         cfg = json.loads(read(self.settings))
         entries = cfg["hooks"]["PreToolUse"]
-        self.assertEqual(len(entries), 3)  # the gate, the testfail-running warning (NFX-271), the device guard (NFX-341)
+        # the gate, the testfail-running warning (NFX-271), the device guard (NFX-341), the ticket switch (NFX-187)
+        self.assertEqual(len(entries), 4)
         self.assertIn("review-gate.py", entries[0]["hooks"][0]["command"])
         self.assertIn("testfail-running.py", entries[1]["hooks"][0]["command"])
         self.assertIn("device_guard.py", entries[2]["hooks"][0]["command"])
         self.assertEqual(entries[2]["matcher"], "Bash|PowerShell")
+        self.assertIn("wave_switch.py", entries[3]["hooks"][0]["command"])
         self.assertTrue(os.path.exists(os.path.join(self.home, ".claude", "hooks", "device_guard.py")))
 
     def test_second_run_changes_nothing(self):
@@ -423,8 +425,8 @@ class DriftHookRegistration(Base):
         self.sync()
         cmds = [h["command"] for e in json.loads(read(self.settings))["hooks"]["SessionStart"] for h in e["hooks"]]
         self.assertEqual(cmds[0], "mine.sh")
-        self.assertEqual(sum("nousfx-drift.py" in c for c in cmds), 1)
-        self.assertIn(self.repo, cmds[-1])
+        drift, = [c for c in cmds if "nousfx-drift.py" in c]
+        self.assertIn(self.repo, drift)
 
     def test_a_hook_added_after_ours_keeps_its_place_and_check_stays_clean(self):
         self.sync()
@@ -434,7 +436,8 @@ class DriftHookRegistration(Base):
         self.assertEqual(self.sync("--check").returncode, 0)  # in place: no false drift
         self.sync()
         cmds = [h["command"] for e in json.loads(read(self.settings))["hooks"]["SessionStart"] for h in e["hooks"]]
-        self.assertEqual([("nousfx-drift.py" in c, c == "later.sh") for c in cmds], [(True, False), (False, True)])
+        self.assertEqual([next(n for n in ("nousfx-drift.py", "wave_switch.py", "later.sh") if n in c) for c in cmds],
+                         ["nousfx-drift.py", "wave_switch.py", "later.sh"])
 
     def test_windows_command_uses_python_and_powershell(self):
         self.sync("--platform", "windows")
@@ -580,6 +583,35 @@ class ContextWarnHook(Base):
         self.sync("--tools", "claude,agy")
         for base, _, files in os.walk(os.path.join(self.home, ".gemini")):
             self.assertNotIn("context_warn.py", files, base)
+
+
+class WaveSwitchHook(Base):
+    """NFX-187: the ticket-switch hook is two rows (one per matcher) and one copied file."""
+
+    def entries(self, event):
+        return [e for e in json.loads(read(self.settings))["hooks"][event] if "wave_switch.py" in e["hooks"][0]["command"]]
+
+    def test_registered_once_per_event_behind_the_gate(self):
+        script = os.path.join(self.home, ".claude", "hooks", "wave_switch.py")
+        for _ in range(2):
+            self.assertEqual(self.sync().returncode, 0)
+            for event, matcher, args in (("PreToolUse", "Bash|PowerShell", " --allow-override"), ("SessionStart", "clear", "")):
+                entry, = self.entries(event)
+                self.assertEqual(entry["matcher"], matcher)
+                self.assertEqual([h["command"] for h in entry["hooks"]], [f'python3 -I -B "{script}"{args}'])
+        hooks = json.loads(read(self.settings))["hooks"]
+        self.assertIn("review-gate.py", hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertTrue(any("nousfx-drift.py" in e["hooks"][0]["command"] for e in hooks["SessionStart"]))
+        self.assertEqual(read(script), read(os.path.join(ROOT, "claude", "hooks", "wave_switch.py")))
+        self.assertEqual(self.sync("--check").returncode, 0)
+
+    def test_the_file_is_planned_once(self):
+        self.assertEqual(len(nousfx_sync.CLAUDE_HOOK_FILES), len(set(nousfx_sync.CLAUDE_HOOK_FILES)))
+
+    def test_not_copied_for_agy(self):
+        self.sync("--tools", "claude,agy")
+        for base, _, files in os.walk(os.path.join(self.home, ".gemini")):
+            self.assertNotIn("wave_switch.py", files, base)
 
 
 class RulesBudget(Base):
