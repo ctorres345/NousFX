@@ -375,7 +375,8 @@ def kill_tree(pid):
 
 
 def run_capped(cmd, timeout, **kw):
-    """(exit code, stdout, stderr), or None when the command ran past `timeout`; all it started is killed then."""
+    """(exit code, stdout, stderr), or None when the command ran past `timeout`; all it started is killed then.
+    After a stop it raises EvalError: the exit code of a killed command says nothing about the agent."""
     p = LIVE.start(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                    errors="replace", start_new_session=True, **kw)
     try:
@@ -387,6 +388,8 @@ def run_capped(cmd, timeout, **kw):
         return None
     finally:
         LIVE.ended(p)
+        if LIVE.stopped:
+            raise EvalError("interrupted")
     return p.returncode, out, err
 
 
@@ -504,16 +507,27 @@ def take_away(repo, tmp):
     """Move the copy out of the only folder the agent's sandbox can write to, so a process it left cannot change what is scored."""
     os.makedirs(os.path.join(tmp, "scored"))
     moved = os.path.join(tmp, "scored", "repo")
-    os.rename(repo, moved)
+    try:
+        os.chmod(repo, 0o700)
+        os.rename(repo, moved)
+    except OSError as e:
+        raise BadCopy("the copy cannot be moved: %s" % e)
     return moved
 
 
 @contextlib.contextmanager
 def ending_like_ctrl_c():
-    """A closed terminal or a `kill` stops the runs too: each claude has a session of its own and would go on without a cap."""
+    """A closed terminal or a `kill` stops the runs too: each claude has a session of its own and would go on without a cap.
+    Only the first signal counts, so a second one cannot cut the stop short. One that is ignored, as under nohup, stays so."""
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+              if signal.getsignal(s) != signal.SIG_IGN}
+
     def interrupt(*_):
+        for s in before:
+            signal.signal(s, signal.SIG_IGN)
         raise KeyboardInterrupt
-    before = {s: signal.signal(s, interrupt) for s in (signal.SIGTERM, signal.SIGHUP)}
+    for s in before:
+        signal.signal(s, interrupt)
     try:
         yield
     finally:
@@ -530,8 +544,8 @@ def run_task(task, n, args, home, sha, prefix, logs):
         data, note = run_claude(claude_command(task, home, args.model, args.budget), repo, clean_env(home), args.timeout)
         seconds = round(time.monotonic() - start)
         gate, gate_why, diff = "", "", ""
-        repo = take_away(repo, tmp)
         try:
+            repo = take_away(repo, tmp)
             restore_git(repo, state)
             gate, gate_why = gate_result(home, repo, tmp)
             diff = changes(repo, tmp)

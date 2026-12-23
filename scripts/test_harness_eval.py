@@ -53,6 +53,7 @@ if mode != "lazy":
         with open("name.txt", "wb") as f: f.write("caf\xe9".encode("latin-1"))
         git("add", "name.txt")
     git("commit", "-qam", "EVAL-1: title")
+    if mode == "read-only": os.chmod(".", 0o555)
     if mode == "nested": git("init", "-q", "a/nested")
     if mode == "no-origin": git("update-ref", "-d", "refs/remotes/origin/main")
 session = str(uuid.uuid4())
@@ -103,6 +104,7 @@ class Base(unittest.TestCase):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.tmp = os.path.realpath(t.name)
+        self.addCleanup(setattr, he.LIVE, "stopped", False)
 
     def call(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -226,9 +228,10 @@ class RunTest(Base):
         self.assertEqual((self.csv("h")[0]["passed"], self.csv("h")[0]["note"]), ("0", "timeout"))
 
     def test_what_the_agent_broke_is_a_fail_and_not_an_outage(self):
-        self.env(FAKE_MODE="no-origin")
-        self.assertEqual(self.run_eval("--runs", "1", label="o")[0], 0)
-        self.assertEqual(self.csv("o")[0]["passed"], "1", "origin/main was not put back")
+        for mode in ("no-origin", "read-only"):
+            self.env(FAKE_MODE=mode)
+            self.assertEqual(self.run_eval("--runs", "1", label=mode)[0], 0, mode)
+            self.assertEqual(self.csv(mode)[0]["passed"], "1", "%s was not repaired" % mode)
         for mode in ("nested", "latin1"):
             self.env(FAKE_MODE=mode)
             self.assertEqual(self.run_eval("--runs", "1", label=mode)[0], 0, mode)
@@ -290,10 +293,10 @@ class RunTest(Base):
         self.env(FAKE_MODE="hang")
         real = he.concurrent.futures.ThreadPoolExecutor.map
 
-        def by_hand():
-            raise KeyboardInterrupt
-        for name, end in (("ctrl-c", by_hand), ("term", lambda: os.kill(os.getpid(), signal.SIGTERM)),
-                          ("hup", lambda: os.kill(os.getpid(), signal.SIGHUP))):
+        def kill_and_signal_again(pid, kill=he.kill_tree):
+            os.kill(os.getpid(), signal.SIGHUP)
+            kill(pid)
+        for name, sent in (("ctrl-c", signal.SIGINT), ("term", signal.SIGTERM), ("hup", signal.SIGHUP)):
             put(self.log)
 
             def interrupted(pool, one, todo):
@@ -303,16 +306,50 @@ class RunTest(Base):
                         if f.read().count("\n") == 3:
                             break
                     time.sleep(0.05)
-                end()
+                os.kill(os.getpid(), sent)
                 time.sleep(5)
             start = time.monotonic()
-            with mock.patch.object(he.concurrent.futures.ThreadPoolExecutor, "map", interrupted):
+            with mock.patch.object(he.concurrent.futures.ThreadPoolExecutor, "map", interrupted), \
+                    mock.patch.object(he, "kill_tree", kill_and_signal_again):
                 code, out = self.run_eval("--runs", "3", label=name)
             self.assertEqual(code, 1, name)
             self.assertIn("interrupted", out)
             self.assertLess(time.monotonic() - start, 30)
             self.assertEqual([c["pid"] for c in self.calls() if self.alive(c["pid"])], [], name)
             self.assertEqual(he.LIVE.pids, set())
+
+    def test_a_stop_while_a_run_is_scored_writes_no_row(self):
+        real_map, real_contained = he.concurrent.futures.ThreadPoolExecutor.map, he.contained
+        for step in ("review-gate.py", "web_title_accept.py"):
+            reached = threading.Event()
+
+            def slow(words, *more):
+                if any(step in w for w in words):
+                    reached.set()
+                    return ["sleep", "60"]
+                return real_contained(words, *more)
+
+            def interrupted(pool, one, todo):
+                list(real_map(pool, lambda x: pool.submit(one, x), todo))
+                reached.wait(20)
+                while not he.LIVE.pids:
+                    time.sleep(0.01)
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+            with mock.patch.object(he.concurrent.futures.ThreadPoolExecutor, "map", interrupted), \
+                    mock.patch.object(he, "contained", slow):
+                self.assertEqual(self.run_eval("--runs", "1", label=step)[0], 1)
+            self.assertFalse(os.path.exists(os.path.join(self.state, "results", step + ".csv")), step)
+            self.assertEqual(self.run_eval("--runs", "1", "--resume", label=step)[0], 0)
+            self.assertEqual(self.csv(step)[0]["passed"], "1")
+
+    def test_an_ignored_signal_stays_ignored(self):
+        before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, before)
+        with he.ending_like_ctrl_c():
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertNotEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
     def test_a_process_the_agent_left_cannot_change_what_is_scored(self):
         code, out, _ = he.run_capped(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], 10)
