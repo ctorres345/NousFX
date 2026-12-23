@@ -14,6 +14,16 @@
             "timeout": 60
           }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/wave_switch.py\"; [ -f \"$HOME/.claude/hooks/wave_switch.py\" ] || [ ! -f \"$f\" ] || exec python3 -I -B \"$f\"",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -34,6 +44,18 @@
             "type": "command",
             "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/context_warn.py\"; [ -f \"$HOME/.claude/hooks/context_warn.py\" ] || [ ! -f \"$f\" ] || exec python3 -I -B \"$f\"",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/wave_switch.py\"; [ -f \"$HOME/.claude/hooks/wave_switch.py\" ] || [ ! -f \"$f\" ] || exec python3 -I -B \"$f\"",
+            "timeout": 10
           }
         ]
       }

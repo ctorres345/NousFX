@@ -183,6 +183,7 @@ To use the spec-to-ticket flow, also run `/setup-matt-pocock-skills` once. It re
 - `/handoff` writes `~/.local/state/nousfx/handoffs/<key>.md`, one note that Claude and agy share, outside the repo, so the next session, in the main checkout or any worktree, starts from a short note instead of a huge context. Why worktree sessions keep durable files outside the repo is in [docs/worktrees.md](docs/worktrees.md).
 - One task per session. For a wave (2 or more tickets), each ticket gets its own fresh session; the three cases are in the `handoff` skill. Use `/compact focus on <topic>` at milestones.
 - When a session's context passes 150,000 tokens, and again near auto-compaction, a hook asks Claude to run `/handoff` and suggest a new session ([docs/sync.md](docs/sync.md#context-size-warning)).
+- A hook stops a session that worked one ticket from switching to another ticket's branch ([docs/sync.md](docs/sync.md#ticket-switch)).
 - `python3 -I scripts/usage-report.py --days 14` shows where tokens go.
 
 ## What's in the repo
