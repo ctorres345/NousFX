@@ -30,7 +30,7 @@ NFX-222: a Python import error naming a .py file the change added splits by who 
 that is not a test (docs count) names it, it is production, and the verdict is `yes`. When only tests name it, it is a
 helper: a note says to list it in `[check] tests`. A `build` also lists `  suite: <name>` for each failing suite the
 log names. These notes go in the stamp, so `attest` prints them too.
-The check, its timeout and its two optional keys come from `[check]` in .nousfx/project.toml, read where the gate
+The check, its timeout and its three optional keys come from `[check]` in .nousfx/project.toml, read where the gate
 reads it (the default branch's copy when it has one):
     tests = ["glob", ...]       test files; default is test_*, *_test.*, a tests/ folder, a Gradle test source set
                                 (src/test*/, src/androidTest*/, src/*Test/), or a *Test.* / *Tests.* name outside
@@ -38,6 +38,8 @@ reads it (the default branch's copy when it has one):
     failure_pattern = "regex"   matched per line against the restored run's output; group 1 (or the whole match) is a
                                 failing test's name; default covers unittest, pytest, go, cargo,
                                 Gradle and Flutter
+    setup = "command"           installs the gitignored dependencies the check needs (`npm ci`, `flutter pub get`);
+                                run in the clone, never in the real tree (NFX-296, install_dependencies)
 
 A finished run writes a signed stamp in the git dir (claude-testfail-pass) binding tree, branch, base, check and
 config. `attest` never runs anything: it prints the same line, with run's exit code, for a stamp that matches the
@@ -103,6 +105,12 @@ RUN_CHECKS_SUITE_FAILED =r"^FAIL (\S+) \(\d+s\)$"
 UNITTEST_MODULE_UNLOADABLE = r"^ERROR: \S+ \(unittest\.loader\._FailedTest\.(\S+)\)$"
 PYTEST_COLLECTION_ERROR = r"ERROR collecting (\S+)"
 SUITE_LINE = re.compile("|".join([RUN_CHECKS_SUITE_FAILED, UNITTEST_MODULE_UNLOADABLE, PYTEST_COLLECTION_ERROR]), re.M)
+DEPENDENCY_FILES = ("package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+                    "pubspec.yaml", "pubspec.lock", "requirements*.txt", "pyproject.toml", "poetry.lock", "uv.lock",
+                    "Pipfile", "Pipfile.lock", "setup.py", "setup.cfg", "environment.yml", "bun.lock", "bun.lockb",
+                    "Gemfile", "Gemfile.lock", "composer.json", "composer.lock")
+DEPENDENCY_FOLDER_FILE = re.compile(r"(?:^|/)requirements/[^/]+\.txt$")
+ACTIVE_ENVIRONMENTS = ("VIRTUAL_ENV", "CONDA_PREFIX")
 GIT_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")  # as the gate's run_check drops them
 RUNNING_MARKER = "claude-testfail-running"  # read by claude/hooks/testfail-running.py (NFX-271)
 VERDICT_EXIT = {"yes": 0, "n/a": 0, "no": 1, "build": 1, "baseline-fail": 1}
@@ -330,7 +338,8 @@ def paths_z(text):
 
 
 def read_config(gate, top, check):
-    """(test globs or None, compiled failure pattern) from the same [check] table the command came from."""
+    """(test globs or None, compiled failure pattern, setup command or None) from the [check] table the command came
+    from."""
     with refusing(f"cannot read [check] in {gate.CHECK_FILE}"):
         if check["source"] == "working tree":
             with open(os.path.join(top, gate.CHECK_FILE), encoding="utf-8") as f:
@@ -348,7 +357,10 @@ def read_config(gate, top, check):
         compiled = re.compile(pattern, re.M)
     except re.error as e:
         raise Refused(f"[check] failure_pattern is not a valid regular expression: {e}") from None
-    return globs, compiled
+    setup_command = table.get("setup")
+    if setup_command is not None and not (isinstance(setup_command, str) and setup_command.strip()):
+        raise Refused("[check] setup must be a command string")
+    return globs, compiled, setup_command
 
 
 def is_jvm_test(parts):
@@ -406,7 +418,8 @@ def split(tier, top, base, tree, globs):
     return tests, production, restore
 
 
-Setup = collections.namedtuple("Setup", "top check globs pattern base branch tree fields")
+Setup = collections.namedtuple("Setup", "top check globs pattern base branch tree fields setup_command",
+                               defaults=(None,))
 
 
 def resolve_base(tier, top, base):
@@ -433,18 +446,18 @@ def setup(gate, base, tree1=None):
         check, _ = gate.trusted_check(top)
     if not check:
         raise Refused(f"no [check] command in {gate.CHECK_FILE}; the test-fail check runs the project's check")
-    globs, pattern = read_config(gate, top, check)
+    globs, pattern, setup_command = read_config(gate, top, check)
     base = resolve_tree1(tree1, top) if tree1 is not None else resolve_base(tier, top, base)
     with refusing("cannot read the repo here"):
         branch = gate.current_branch(top)
         if branch == "HEAD":
             raise Refused("HEAD is detached, and a test-fail stamp covers only the branch it was recorded on")
         tree = gate.worktree_tree(top)  # the gate's own hash (NFX-207), so the gate can reproduce the stamp tree
-    config = json.dumps([check["command"], check["timeout"], globs, pattern.pattern], sort_keys=True)
+    config = json.dumps([check["command"], check["timeout"], globs, pattern.pattern, setup_command], sort_keys=True)
     fields = {"kind": KIND, "tree": tree, "branch": branch, "base": base, "command": check["command"],
               "source": check["source"], "timeout": check["timeout"],
               "config_sha": hashlib.sha256(config.encode("utf-8")).hexdigest()}
-    return tier, Setup(top, check, globs, pattern, base, branch, tree, fields)
+    return tier, Setup(top, check, globs, pattern, base, branch, tree, fields, setup_command)
 
 
 def tail(path):
@@ -577,6 +590,78 @@ def reset_clone(copy, tree, quiet):
     git(["read-tree", "--reset", "-u", tree], copy, quiet)
 
 
+def project_roots(top):
+    """The folders of every work tree of this repo, as git prints them: the main checkout holds dependencies too."""
+    lines = git(["worktree", "list", "--porcelain"], top).splitlines()
+    return unique([top] + [n[len("worktree "):] for n in lines if n.startswith("worktree ")])
+
+
+def names_a_root(value, roots):
+    """True when the text holds a path at or under a root, as written or, for a path, after following symlinks.
+    Case is ignored: macOS and Windows open the same folder under another case."""
+    text = value + "\0" + (os.path.realpath(value) if os.path.isabs(value) else "")
+    return any(re.search(r"(?<![\w.~@+-])" + re.escape(root) + r"(?![^\s\\/:;,\"'\0])", text, re.I) for root in roots)
+
+
+@contextlib.contextmanager
+def without_project_paths(top):
+    """os.environ without what points into the real project: an active virtualenv's VIRTUAL_ENV, or a
+    node_modules/.bin on PATH, would send an install or a tool in the clone to the real dependency folder. A *PATH
+    variable loses only those entries. An active environment outside the project is dropped the same way, also when a
+    variable only names it (conda, pyenv-virtualenv): pip would install into it. Its condabin stays, when outside the
+    project: with conda's base active, that folder is the only way to `conda`. HOME stays, also when the repo is the
+    home folder, and so do the suite slot variables: without them the check would wait for the slot this process
+    holds."""
+    active = [os.environ[n] for n in ACTIVE_ENVIRONMENTS if os.path.isabs(os.environ.get(n, ""))]
+    project, active = (unique(p for root in roots for p in (root, os.path.realpath(root)))
+                       for roots in (project_roots(top), active))
+    roots = unique(project + active)
+    launchers = [p for p in (os.path.join(a, "condabin") for a in active) if not names_a_root(p, project)]
+    before = dict(os.environ)
+    by_name = ["CONDA_DEFAULT_ENV"] + ["PYENV_VERSION"] * ("PYENV_VIRTUAL_ENV" in before)
+    try:
+        for name in by_name:
+            os.environ.pop(name, None)
+        for name, value in dict(os.environ).items():
+            if name.upper() in ("HOME", "USERPROFILE") or name.startswith("NOUSFX_SUITE_SLOT"):
+                continue
+            if name.upper().endswith("PATH"):
+                kept = [p for p in value.split(os.pathsep) if p in launchers or not names_a_root(p, roots)]
+                if not kept:
+                    del os.environ[name]
+                elif len(kept) < len(value.split(os.pathsep)):
+                    os.environ[name] = os.pathsep.join(kept)
+            elif names_a_root(value, roots):
+                del os.environ[name]
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+
+
+def install_dependencies(gate, s, copy, log):
+    """Run `[check] setup` in the clone, which has no gitignored file (NFX-296). The real folders are never linked or
+    copied: a check that writes to a linked one changes the project, and links inside a copied one can lead back to the
+    unrestored source. Call it with the clone at s.tree, so both halves run with the dependencies of the change."""
+    if not s.setup_command:
+        return
+    ok, why = gate.run_check(copy, {**s.check, "command": s.setup_command}, log)
+    if not ok:
+        reason = f"the [check] setup command {why}, so there is no verdict: {s.setup_command}"
+        raise Refused(f"{reason}\n{tail(log)}".rstrip())
+
+
+def dependency_note(s, restore):
+    """The note a verdict needs when the change touches a dependency file: the restored half put the file back but kept
+    what the change's version of it installed."""
+    changed = [p for p in restore if DEPENDENCY_FOLDER_FILE.search(p)
+               or any(fnmatch.fnmatchcase(os.path.basename(p), f) for f in DEPENDENCY_FILES)]
+    if not s.setup_command or not changed:
+        return []
+    return [f"{', '.join(changed)} changed, but both halves ran with the new dependencies: a `no` says nothing "
+            "about a bump, and a `yes` can come from a package the change removed or bumped"]
+
+
 def run_in_copy(gate, s, restore, slot_limit=None):
     """(verdict, named, log tail, notes, source) from the runs in a temporary clone, which is always removed.
     A matching run-check stamp (NFX-209) puts the restored run first. When it passes, the verdict is `no` and the
@@ -586,6 +671,7 @@ def run_in_copy(gate, s, restore, slot_limit=None):
     scratch = tempfile.mkdtemp(prefix=CLONE_PARENT_PREFIX)
     copy = os.path.join(scratch, CLONE_DIR)
     log1, log2 = os.path.join(scratch, "with-change.log"), os.path.join(scratch, "restored.log")
+    setup_log = os.path.join(scratch, "setup.log")
     nohooks = os.path.join(scratch, "no-hooks")
     os.mkdir(nohooks)
     # The user's global core.hooksPath would run its hooks on the clone's checkout; point it at an empty folder.
@@ -600,6 +686,9 @@ def run_in_copy(gate, s, restore, slot_limit=None):
         write_marker(gate, s)  # NFX-271: time queued for the slot is not run time, so expires starts again
         refuse_if_tree_changed(gate, s)
         stamped = check_stamp(gate, s)
+        if s.setup_command:
+            slot.enter_context(without_project_paths(s.top))
+        install_dependencies(gate, s, copy, setup_log)
         if not stamped:
             baseline = run_with_change(gate, s, copy, log1, " Stopped after the first half.")
             if baseline:
@@ -613,18 +702,24 @@ def run_in_copy(gate, s, restore, slot_limit=None):
         back = [p for p in restore if p in in_base]
         for i in range(0, len(back), RESTORE_BATCH):
             git(["checkout", s.base, "--", *back[i:i + RESTORE_BATCH]], copy, quiet)
+        if s.setup_command:
+            for pubspec in (p for p in back if os.path.basename(p) == "pubspec.yaml"):
+                # NFX-296: `flutter test` runs `pub get` itself when pubspec.yaml is newer than the install
+                os.utime(os.path.join(copy, pubspec), (0, 0))
         ok, why = gate.run_check(copy, s.check, log2)
         if ok:
-            return "no", [], "", [], ("stamp" if stamped else "clone")
+            return "no", [], "", dependency_note(s, restore), ("stamp" if stamped else "clone")
         if why.startswith("did not finish"):
             raise Refused(f"the restored check {why}; a timeout is never a pass. No stamp recorded.")
         if stamped:
             refuse_if_tree_changed(gate, s)
             reset_clone(copy, s.tree, quiet)
+            install_dependencies(gate, s, copy, setup_log)
             baseline = run_with_change(gate, s, copy, log1)
             if baseline:
                 return (*baseline, "fallback")
         verdict, named, notes = verdict_from_logs(s, added, log1, log2)
+        notes += dependency_note(s, restore)
         return verdict, named, ("" if verdict == "yes" else tail(log2)), notes, ("fallback" if stamped else "clone")
     finally:
         slot.close()
@@ -648,7 +743,9 @@ def write_marker(gate, s):
     try:
         path = gate.git_path(RUNNING_MARKER, s.top)
         start = time.time()
-        body = {"tree": s.tree, "pid": os.getpid(), "start": start, "expires": start + 2 * s.check["timeout"] + 600}
+        halves, commands_per_half = 2, 2 if s.setup_command else 1
+        body = {"tree": s.tree, "pid": os.getpid(), "start": start,
+                "expires": start + halves * commands_per_half * s.check["timeout"] + 600}
         fd, tmp = tempfile.mkstemp(prefix=RUNNING_MARKER + "-", dir=os.path.dirname(path))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:

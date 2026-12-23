@@ -979,6 +979,289 @@ class CommentsOnly(Base):
 GATE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "hooks", "review-gate.py")
 
 
+INSTALL_LIKE_PIP = ("import os\ntarget = os.environ.get('VIRTUAL_ENV') or 'deps'\nos.makedirs(target, exist_ok=True)\n"
+                    "open(os.path.join(target, 'adder.py'), 'w').write('ADD = 1\\n')\n")
+NEEDS_DEPS = ("import os\nimport sys\nimport unittest\nsys.path.insert(0, 'deps')\nimport adder\nimport calc\n\n\n"
+              "class T(unittest.TestCase):\n    def test_add(self):\n"
+              "        self.assertEqual(calc.add(2, 3), 5 * adder.ADD)\n")
+
+
+class CheckSetup(Base):
+    """NFX-296: `[check] setup` installs the gitignored dependencies in the clone before the check runs there."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(self._tmp.name, "steps")
+        self.write(".gitignore", "deps/\n")
+        self.write("install.py", f"open({self.log!r}, 'a').write('setup\\n')\n" + INSTALL_LIKE_PIP)
+        self.write("check.py", "import subprocess, sys\n"
+                   f"open({self.log!r}, 'a').write('check\\n')\n"
+                   "sys.exit(subprocess.call([sys.executable, '-B', '-m', 'unittest', '-q']))\n")
+        self.config(f'"{sys.executable}" -B install.py')
+        self.write("deps/adder.py", "ADD = 1  # the real one\n")
+
+    def config(self, setup, timeout=60):
+        line = "" if setup is None else f"setup = '{setup}'\n"
+        self.commit_base(".nousfx/project.toml",
+                         f"[check]\ncommand = '\"{sys.executable}\" -B check.py'\n{line}timeout = {timeout}\n")
+
+    def fix_with_deps(self):
+        self.write("calc.py", FIXED)
+        self.write("test_calc.py", NEEDS_DEPS)
+
+    def steps(self):
+        with open(self.log, encoding="utf-8") as f:
+            return f.read().split()
+
+    def test_a_repo_whose_tests_need_gitignored_deps_gets_yes(self):
+        self.fix_with_deps()
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+        self.assertIn("failing: test_add", r.stdout)
+        self.assertEqual(self.steps(), ["setup", "check", "check"])
+
+    def test_the_same_repo_without_setup_is_still_baseline_fail(self):
+        self.config(None)
+        self.fix_with_deps()
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "baseline-fail", r.stdout + r.stderr)
+        self.assertEqual(self.steps(), ["check"])
+
+    def test_a_delta_runs_setup_too(self):
+        self.fix_with_deps()
+        r = self.tf("delta", "--tree1", self.git("rev-parse", "HEAD^{tree}"))
+        self.assertIn("Delta-Tests: yes", r.stdout, r.stdout + r.stderr)
+
+    def test_setup_runs_again_after_the_clone_is_reset(self):
+        self.fix_with_deps()
+        r = run_script([GATE, "run-check", "--stamp"], cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        os.remove(self.log)
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+        self.assertIn("with change: run in the clone after the restored run failed", r.stdout)
+        self.assertEqual(self.steps(), ["setup", "check", "setup", "check"])
+
+    def test_a_dependency_the_change_adds_never_fails_the_restored_run(self):
+        self.write("install.py", "")
+        self.commit_base("calc.py", FIXED)
+        self.write("install.py", INSTALL_LIKE_PIP)
+        self.write("calc.py", FIXED + "# touched\nTOUCHED = 1\n")
+        self.write("test_calc.py", NEEDS_DEPS)
+        r = run_script([GATE, "run-check", "--stamp"], cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for source in ("run-check --stamp pass", "run in the clone"):
+            r = self.run_base()
+            self.assertEqual(self.verdict(r), "no", r.stdout + r.stderr)
+            self.assertIn("with change: " + source, r.stdout)
+            stamp = os.path.join(self.repo, ".git", "claude-review-check-pass")
+            if os.path.exists(stamp):
+                os.remove(stamp)
+
+    def test_fm1_the_real_dependency_folder_is_never_written(self):
+        real = os.path.join(self.repo, "deps")
+        self.write("deps/bin/tool", f"#!/bin/sh\necho used > {real}/written-by-tool\n")
+        os.chmod(os.path.join(real, "bin", "tool"), 0o755)
+        self.commit_base("check.py", "import os, shutil, subprocess, sys\n"
+                         "open(os.path.join('deps', 'cache'), 'w').write('x')\n"
+                         "if shutil.which('tool'):\n    subprocess.call(['tool'])\n"
+                         "sys.exit(subprocess.call([sys.executable, '-B', '-m', 'unittest', '-q']))\n")
+        self.fix_with_deps()
+        before = Snapshot(self.repo)
+        r = self.run_base(env={**os.environ, "VIRTUAL_ENV": real.upper() if os.path.isdir(real.upper()) else real,
+                               "PATH": os.path.join(real, "bin") + os.pathsep + os.environ["PATH"]})
+        self.assertTrue(before == Snapshot(self.repo), "the run wrote to the real deps/")
+        self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+
+    def test_fm1_the_main_checkouts_folder_is_not_reachable_from_a_worktree(self):
+        real = os.path.join(self.repo, "deps")
+        tree = os.path.join(self._tmp.name, "tree")
+        self.git("worktree", "add", "-q", "-b", "cesar/NFX-2", tree)
+        self.repo, main = tree, self.repo
+        self.fix_with_deps()
+        before = Snapshot(main)
+        r = self.run_base(env={**os.environ, "VIRTUAL_ENV": real})
+        self.assertTrue(before == Snapshot(main), "the run wrote to the main checkout's deps/")
+        self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+
+    def test_fm1_an_active_environment_outside_the_repo_is_not_written(self):
+        for name in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+            with self.subTest(name):
+                outside = os.path.join(self._tmp.name, name)
+                os.makedirs(os.path.join(outside, "bin"))
+                self.write("install.py", "import os\nos.makedirs('deps', exist_ok=True)\n"
+                           "open('deps/adder.py', 'w').write('ADD = 1\\n')\n"
+                           f"env = os.environ.get({name!r})\n"
+                           f"on_path = {os.path.join(outside, 'bin')!r} in os.environ['PATH'].split(os.pathsep)\n"
+                           f"if env or on_path:\n    open(os.path.join({outside!r}, 'written'), 'w').close()\n")
+                self.fix_with_deps()
+                r = self.run_base(env={**os.environ, name: outside,
+                                       "PATH": os.path.join(outside, "bin") + os.pathsep + os.environ["PATH"]})
+                self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+                self.assertEqual(os.listdir(outside), ["bin"])
+
+    def test_fm1_an_active_environment_chosen_by_name_is_not_written(self):
+        write = "import os\nos.makedirs('deps', exist_ok=True)\nopen('deps/adder.py', 'w').write('ADD = 1\\n')\n"
+        for name, others in (("CONDA_DEFAULT_ENV", {}), ("PYENV_VERSION", {"PYENV_VIRTUAL_ENV": "/envs/mine"})):
+            with self.subTest(name):
+                self.write("install.py", write + f"assert {name!r} not in os.environ, 'would install into it'\n")
+                self.fix_with_deps()
+                r = self.run_base(env={**os.environ, name: "mine", **others})
+                self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+
+    def test_a_python_version_chosen_without_a_virtualenv_stays(self):
+        self.write("install.py", "import os\nos.makedirs('deps', exist_ok=True)\n"
+                   "open('deps/adder.py', 'w').write('ADD = 1\\n')\nassert os.environ['PYENV_VERSION'] == '3.12.1'\n")
+        self.fix_with_deps()
+        env = {k: v for k, v in os.environ.items() if k != "PYENV_VIRTUAL_ENV"}
+        r = self.run_base(env={**env, "PYENV_VERSION": "3.12.1"})
+        self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+
+    def test_a_no_on_a_dependency_bump_says_it_proves_nothing_about_the_bump(self):
+        self.write("install.py", "import os\nos.makedirs('deps', exist_ok=True)\n"
+                   "open('deps/adder.py', 'w').write('ADD = ' + open('package.json').read())\n")
+        self.commit_base("package.json", "1\n")
+        self.write("package.json", "2\n")
+        self.write("test_bump.py", "import sys\nimport unittest\nsys.path.insert(0, 'deps')\nimport adder\n\n\n"
+                   "class T(unittest.TestCase):\n    def test_bump(self):\n        self.assertEqual(adder.ADD, 2)\n")
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "no", r.stdout + r.stderr)
+        self.assertIn("package.json changed, but both halves ran with the new dependencies", r.stdout)
+        self.assertEqual(self.tf("attest", "--base", self.base).stdout, r.stdout)
+
+    def test_a_restored_pubspec_does_not_make_the_check_install_the_old_dependencies(self):
+        install = ("import os\nos.makedirs('deps', exist_ok=True)\n"
+                   "open('deps/adder.py', 'w').write('ADD = ' + open('pubspec.yaml').read())\n")
+        self.write("install.py", install)
+        self.write("check.py", "import os, subprocess, sys\n"
+                   "if os.path.getmtime('pubspec.yaml') >= os.path.getmtime('deps/adder.py'):\n"
+                   "    subprocess.check_call([sys.executable, '-B', 'install.py'])\n"
+                   "sys.exit(subprocess.call([sys.executable, '-B', '-m', 'unittest', '-q']))\n")
+        self.commit_base("pubspec.yaml", "1\n")
+        self.write("pubspec.yaml", "2\n")
+        self.write("test_bump.py", "import sys\nimport unittest\nsys.path.insert(0, 'deps')\nimport adder\n\n\n"
+                   "class T(unittest.TestCase):\n    def test_bump(self):\n        self.assertEqual(adder.ADD, 2)\n")
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "no", r.stdout + r.stderr)
+        self.assertIn("pubspec.yaml changed, but both halves ran with the new dependencies", r.stdout)
+
+    def test_a_yes_that_a_removed_package_may_cause_says_so(self):
+        self.write("install.py", "import os\nos.makedirs('deps', exist_ok=True)\n"
+                   "name = open('requirements/base.txt').read().strip()\n"
+                   "open(f'deps/{name}.py', 'w').write('def add(a, b):\\n    return a + b\\n')\n")
+        swapped = "import sys\nsys.path.insert(0, 'deps')\n\n\ndef add(a, b):\n    import {0}\n    return {0}.add(a, b)\n"
+        self.write("calc.py", swapped.format("oldlib"))
+        self.commit_base("requirements/base.txt", "oldlib\n")
+        self.write("requirements/base.txt", "newlib\n")
+        self.write("calc.py", swapped.format("newlib"))
+        self.write("test_calc.py", COVERING)
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+        self.assertIn("requirements/base.txt changed, but both halves ran with the new dependencies", r.stdout)
+        self.assertEqual(self.tf("attest", "--base", self.base).stdout, r.stdout)
+
+    def environment_left(self, env):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("testfail_in_process", TESTFAIL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(module, "project_roots", return_value=["/app"]), \
+                mock.patch.dict(os.environ, env, clear=True):
+            with module.without_project_paths("/app"):
+                left = dict(os.environ)
+            self.assertEqual(dict(os.environ), env)
+        return left
+
+    def test_only_what_points_into_the_project_leaves_the_environment(self):
+        env = {"HOME": "/app/home", "PATH": "/opt/sdk/app/bin:/app/node_modules/.bin:/usr/bin", "GOPATH": "/go/app",
+               "SRC": "/opt/app", "SIBLING": "/app-two/x", "CACHE_PATH": "/app/.cache", "NODE_OPTIONS": "--require /app/x.js",
+               "URL": "file:///app/x", "OTHER_CASE": "/APP/x", "NOUSFX_SUITE_SLOT_HELD": "12:/app/slots/1"}
+        self.assertEqual(self.environment_left(env), {
+            "HOME": "/app/home", "PATH": "/opt/sdk/app/bin:/usr/bin", "GOPATH": "/go/app", "SRC": "/opt/app",
+            "SIBLING": "/app-two/x", "NOUSFX_SUITE_SLOT_HELD": "12:/app/slots/1"})
+
+    def test_condas_base_environment_keeps_only_its_launcher(self):
+        env = {"CONDA_PREFIX": "/opt/conda", "CONDA_DEFAULT_ENV": "base",
+               "PATH": "/opt/conda/bin:/opt/conda/condabin:/usr/bin"}
+        self.assertEqual(self.environment_left(env), {"PATH": "/opt/conda/condabin:/usr/bin"})
+
+    def test_a_conda_inside_the_project_loses_its_launcher_too(self):
+        env = {"CONDA_PREFIX": "/app/conda", "PATH": "/app/conda/bin:/app/conda/condabin:/usr/bin"}
+        self.assertEqual(self.environment_left(env), {"PATH": "/usr/bin"})
+
+    def test_a_no_with_no_dependency_file_changed_has_no_such_note(self):
+        self.write("calc.py", FIXED)
+        self.write("test_truth.py", UNRELATED_MORE)
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "no", r.stdout + r.stderr)
+        self.assertNotIn("both halves", r.stdout)
+
+    def assertRefused(self, r, reason):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("[check] setup", r.stderr)
+        self.assertIn(reason, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "claude-testfail-pass")))
+
+    def test_fm2_a_setup_that_fails_is_a_refusal_with_its_output(self):
+        self.commit_base("install.py", "import sys\nsys.exit('no network')\n")
+        self.fix_with_deps()
+        r = self.run_base()
+        self.assertRefused(r, "exited with 1")
+        self.assertIn("no network", r.stderr)
+
+    def test_fm2_a_setup_that_times_out_is_a_refusal(self):
+        self.config("sleep 30", timeout=1)
+        self.fix_with_deps()
+        self.assertRefused(self.run_base(), "did not finish within 1 seconds")
+
+    def test_a_setup_that_is_not_a_command_is_a_refusal(self):
+        for value in ('""', "['npm ci']", "true"):
+            self.commit_base(".nousfx/project.toml", f"[check]\ncommand = \"{CHECK}\"\nsetup = {value}\n")
+            self.fix_with_deps()
+            self.assertRefused(self.run_base(), "must be a command string")
+
+    def default_branch_config(self, setup):
+        """Point origin/main at a commit with this setup, leaving the work tree alone."""
+        text = f"[check]\ncommand = '\"{sys.executable}\" -B check.py'\nsetup = '{setup}'\ntimeout = 60\n"
+        path = os.path.join(self._tmp.name, "project.toml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        blob = self.git("hash-object", "-w", path)
+        index = {**os.environ, "GIT_INDEX_FILE": os.path.join(self._tmp.name, "side-index")}
+        for args in (["read-tree", self.base],
+                     ["update-index", "--add", "--cacheinfo", f"100644,{blob},.nousfx/project.toml"]):
+            subprocess.run(["git", *args], cwd=self.repo, env=index, check=True)
+        tree = subprocess.run(["git", "write-tree"], cwd=self.repo, env=index, check=True, capture_output=True,
+                              text=True).stdout.strip()
+        self.git("update-ref", "refs/remotes/origin/main", self.git("commit-tree", tree, "-p", self.base, "-m", "side"))
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+
+    def test_setup_comes_from_the_default_branch_and_attest_refuses_when_it_changes(self):
+        good = f'"{sys.executable}" -B install.py'
+        self.config("exit 3")
+        self.default_branch_config(good)
+        self.fix_with_deps()
+        r = self.run_base()
+        self.assertEqual(self.verdict(r), "yes", r.stdout + r.stderr)
+        self.assertEqual(self.tf("attest", "--base", self.base).returncode, 0)
+        self.default_branch_config(good + " again")
+        r = self.tf("attest", "--base", self.base)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_the_running_marker_leaves_time_for_setup(self):
+        import json
+        copy = os.path.join(self._tmp.name, "marker.json")
+        marker = os.path.join(self.repo, ".git", "claude-testfail-running")
+        self.commit_base("install.py", f"import shutil\nshutil.copy({marker!r}, {copy!r})\n" + INSTALL_LIKE_PIP)
+        self.fix_with_deps()
+        self.assertEqual(self.run_base().returncode, 0)
+        with open(copy, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["expires"], data["start"] + 4 * 60 + 600)
+
+
 class StampReuse(Base):
     """NFX-209: a `run-check --stamp` stamp for this tree, branch and check stands in for the with-change half."""
 
