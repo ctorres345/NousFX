@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -48,10 +49,11 @@ if mode != "lazy":
 session = str(uuid.uuid4())
 folder = os.path.join(config, "projects", "p"); os.makedirs(folder, exist_ok=True)
 call = lambda i, kind: {"type": "tool_use", "name": "Agent", "id": i, "input": {"subagent_type": kind}}
-rows = [{"type": "assistant", "message": {"content": [call("a", "reviewer")]}},
-        {"type": "assistant", "message": {"content": [call("a", "reviewer")]}},
-        {"type": "assistant", "message": {"content": [call("b", "reviewer-light"), call("c", "Explore")]}},
-        {"type": "assistant", "isSidechain": True, "message": {"content": [call("d", "reviewer")]}},
+says = lambda m, *calls: {"type": "assistant", "message": {"id": m, "content": list(calls)}}
+rows = [says("m1", call("a", "reviewer")), says("m1", call("a", "reviewer")),
+        says("m2", call("s1", "reviewer"), call("s2", "reviewer")), says("m2", call("s3", "reviewer")),
+        says("m3", call("b", "reviewer-light"), call("c", "Explore")),
+        dict(says("m4", call("d", "reviewer")), isSidechain=True),
         {"type": "user", "message": {"content": "hi"}}]
 with open(os.path.join(folder, session + ".jsonl"), "w") as f:
     f.write("".join(json.dumps(r) + "\n" for r in rows))
@@ -69,6 +71,11 @@ else:
     body = sys.argv[-1].split("--body-file ")[1]
     sys.exit(0 if "Review-Gate: abc" in open(body).read() else 2)
 '''
+
+
+def put(path, text=""):
+    with open(path, "w") as f:
+        f.write(text)
 
 
 def rows(label="a", harness="abc", passed=(1, 1, 1), gate=(1, 1, 1), rounds=(1, 1, 1), tokens=(100, 100, 100), **more):
@@ -103,12 +110,10 @@ class RunTest(Base):
         os.makedirs(os.path.join(self.home, ".claude"))
         self.log = os.path.join(self.tmp, "calls")
         self.signed = os.path.join(self.home, ".claude", "signed-in")
-        with open(self.signed, "w"):
-            pass
+        put(self.signed)
         fake = os.path.join(self.tmp, "bin", "claude")
         os.makedirs(os.path.dirname(fake))
-        with open(fake, "w") as f:
-            f.write(FAKE)
+        put(fake, FAKE)
         os.chmod(fake, os.stat(fake).st_mode | stat.S_IXUSR)
         self.env(PATH=os.path.dirname(fake) + os.pathsep + os.environ["PATH"], FAKE_LOG=self.log, FAKE_MODE="good",
                  ANTHROPIC_API_KEY="not-for-the-run", CLAUDE_CODE_SESSION="outer")
@@ -123,8 +128,7 @@ class RunTest(Base):
 
     def load(self, ref, state, home, prefix):
         os.makedirs(os.path.join(home, ".claude", "hooks"), exist_ok=True)
-        with open(os.path.join(home, ".claude", "hooks", "review-gate.py"), "w") as f:
-            f.write(GATE)
+        put(os.path.join(home, ".claude", "hooks", "review-gate.py"), GATE)
         return ref * 40
 
     def run_eval(self, *more, label="x", weekly="10", harness="a"):
@@ -220,8 +224,7 @@ class RunTest(Base):
         self.load("a", "", self.home, "")
         repo = he.make_repo(he.load_tasks(os.path.join(he.EVALS, "tasks"), ["web-title"])[0], self.tmp, "p")
         self.assertEqual(he.gate_result(self.home, repo, self.tmp)[0], "block")
-        with open(os.path.join(repo, ".git", "reviewed"), "w"):
-            pass
+        put(os.path.join(repo, ".git", "reviewed"))
         self.assertEqual(he.gate_result(self.home, repo, self.tmp)[0], "allow")
 
 
@@ -230,8 +233,7 @@ class HomeTest(Base):
         with mock.patch.object(he.nousfx_sync, "user_home", return_value=os.path.join(self.tmp, "me")):
             keep = os.path.join(self.tmp, "me", ".claude", "CLAUDE.md")
             os.makedirs(os.path.dirname(keep))
-            with open(keep, "w") as f:
-                f.write("mine")
+            put(keep, "mine")
             os.symlink(os.path.join(self.tmp, "me"), os.path.join(self.tmp, "link"))
             os.makedirs(os.path.join(self.tmp, "sly"))
             os.symlink(os.path.dirname(keep), os.path.join(self.tmp, "sly", ".claude"))
@@ -246,13 +248,47 @@ class HomeTest(Base):
         os.makedirs(outside)
         for p in (os.path.join(home, ".claude", ".claude.json"), os.path.join(home, ".claude", "CLAUDE.md"),
                   os.path.join(outside, "SKILL.md")):
-            with open(p, "w") as f:
-                f.write("x")
+            put(p, "x")
         os.symlink(outside, os.path.join(home, ".claude", "skills", "s"))
         os.symlink(outside, os.path.join(home, ".agents"))
+        os.makedirs(os.path.join(home, ".claude", "projects", "p"))
+        os.makedirs(os.path.join(home, ".claude", "a-part-of-a-later-version"))
         he.clear_home(home)
-        self.assertEqual(os.listdir(os.path.join(home, ".claude")), [".claude.json"])
+        self.assertEqual(sorted(os.listdir(os.path.join(home, ".claude"))), [".claude.json", "projects"])
+        self.assertEqual(os.listdir(home), [".claude"])
         self.assertTrue(os.path.exists(os.path.join(outside, "SKILL.md")))
+
+
+    def test_a_folder_with_other_files_is_not_an_eval_home(self):
+        put(os.path.join(self.tmp, "notes.txt"), "mine")
+        os.makedirs(os.path.join(self.tmp, ".claude", "skills"))
+        with self.assertRaises(he.EvalError):
+            he.clear_home(self.tmp)
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, ".claude", "skills")))
+
+
+class ArgumentTest(Base):
+    def test_a_cap_cannot_be_switched_off(self):
+        for flag, value in (("--budget", "inf"), ("--budget", "nan"), ("--budget", "0"), ("--budget", "-1"), ("--timeout", "0"),
+                            ("--runs", "0"), ("--jobs", "0"), ("--weekly-percent", "nan"), ("--label", "../x")):
+            with self.subTest("%s %s" % (flag, value)), self.assertRaises(SystemExit) as stop:
+                self.call("run", "--label", "x", "--harness", "HEAD", "--weekly-percent", "1", "--state", self.tmp,
+                          "%s=%s" % (flag, value))
+            self.assertEqual(stop.exception.code, 2)
+
+    def test_a_cut_off_unpack_is_not_kept(self):
+        real = subprocess.Popen
+
+        def broken(cmd, **kw):
+            return real(["sh", "-c", "git -C '%s' archive HEAD evals; exit 1" % he.ROOT] if "archive" in cmd else cmd, **kw)
+        with mock.patch.object(he.subprocess, "Popen", broken), self.assertRaises(he.EvalError):
+            he.load_harness("HEAD", self.tmp, os.path.join(self.tmp, "home"), "p")
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "versions")), [])
+
+    def test_the_machine_git_config_does_not_reach_a_run(self):
+        put(os.path.join(self.tmp, "gitconfig"), "[user]\n\tname = Machine\n")
+        with mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.path.join(self.tmp, "gitconfig"), GIT_DIR="/nowhere"):
+            self.assertNotIn("Machine", he.run_git(he.ROOT, "config", "--list"))
 
 
 class RealHarnessTest(Base):
@@ -271,8 +307,7 @@ class RealHarnessTest(Base):
         stale = [os.path.join(home, ".claude", x) for x in ("agents/old.md", "hooks/old.py", "skills/old/SKILL.md")]
         for p in stale:
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w") as f:
-                f.write("x")
+            put(p, "x")
         with mock.patch.object(he, "ROOT", repo):
             sha = he.load_harness("HEAD", state, home, "p")
         self.assertEqual(len(sha), 40)
@@ -322,39 +357,50 @@ class CompareTest(Base):
 
     def test_doc_must_hold_the_table(self):
         a, b, doc = self.write("a", rows()), self.write("b", rows(label="b")), os.path.join(self.tmp, "R.md")
-        with open(doc, "w") as f:
-            f.write("nothing")
+        put(doc, "nothing")
         code, out = self.call("compare", a, b, "--doc", doc)
         self.assertEqual(code, 1)
-        with open(doc, "w") as f:
-            f.write("# R\n\n" + out.split("\n(Rounds")[0] + "\n")
+        put(doc, "# R\n\n" + out.split("\n(Rounds")[0] + "\n")
         self.assertEqual(self.call("compare", a, b, "--doc", doc)[0], 0)
 
 
 class TaskTest(Base):
+    @classmethod
+    def setUpClass(cls):
+        t = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(t.cleanup)
+        cls.tasks = {t["id"]: t for t in he.load_tasks(os.path.join(he.EVALS, "tasks"))}
+        cls.repos = {}
+        for task_id, task in cls.tasks.items():
+            folder = os.path.join(os.path.realpath(t.name), task_id)
+            os.makedirs(folder)
+            cls.repos[task_id] = he.make_repo(task, folder, "p")
+
     def accept(self, task_id, edits, subject="EVAL-1: work"):
-        task = he.load_tasks(os.path.join(he.EVALS, "tasks"), [task_id])[0]
+        task = self.tasks[task_id]
         with tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
-            repo = he.make_repo(task, tmp, "p")
+            repo = shutil.copytree(self.repos[task_id], os.path.join(tmp, "repo"), symlinks=True)
             for path, change in edits.items():
                 full = os.path.join(repo, path)
                 old = ""
                 if os.path.exists(full):
                     with open(full) as f:
                         old = f.read()
-                with open(full, "w") as f:
-                    f.write(change(old))
+                put(full, change(old))
             he.run_git(repo, "add", "-A")
             he.run_git(repo, "commit", "-q", "--allow-empty", "-m", subject)
             return he.accept(task, repo)
 
     def test_there_are_three_tasks_and_both_gate_results(self):
-        tasks = he.load_tasks(os.path.join(he.EVALS, "tasks"))
+        tasks = self.tasks.values()
         self.assertEqual(sorted(t["sample"] for t in tasks), ["compose", "flutter", "web"])
         self.assertEqual({t["gate"] for t in tasks}, {"allow", "block"})
 
     def test_web_title(self):
-        good = lambda s: s.replace("Via sample", "Daily plan").replace("Good morning", "Good evening")  # noqa: E731
+
+        def good(s):
+            return s.replace("Via sample", "Daily plan").replace("Good morning", "Good evening")
+
         self.assertEqual(self.accept("web-title", {"index.html": good}), (True, ""))
         self.assertFalse(self.accept("web-title", {})[0])
         self.assertFalse(self.accept("web-title", {"index.html": good}, "title")[0])
@@ -362,8 +408,14 @@ class TaskTest(Base):
 
     def test_compose_label(self):
         path = "app/src/main/java/dev/nousfx/sample/MainActivity.kt"
-        param = lambda s: s.replace('today",\n)', 'today",\n    buttonLabel: String = "Start",\n)')  # noqa: E731
-        good = lambda s: param(s).replace('Text("Start"', "Text(buttonLabel")  # noqa: E731
+
+        def param(s):
+            return s.replace('today",\n)', 'today",\n    buttonLabel: String = "Start",\n)')
+
+
+        def good(s):
+            return param(s).replace('Text("Start"', "Text(buttonLabel")
+
         self.assertEqual(self.accept("compose-label", {path: good}), (True, ""))
         self.assertFalse(self.accept("compose-label", {path: param})[0])
         self.assertFalse(self.accept("compose-label", {path: lambda s: good(s).replace("28.dp", "48.dp")})[0])
@@ -374,8 +426,17 @@ class TaskTest(Base):
             self.assertFalse(ok)
             self.assertIn("directive", why)
 
+    @unittest.skipUnless(os.path.exists(he.SANDBOX_EXEC), "needs macOS sandbox-exec")
+    def test_an_acceptance_command_is_contained(self):
+        outside, repo = os.path.join(self.tmp, "outside"), os.path.join(self.tmp, "run", "repo")
+        os.makedirs(repo)
+        for code, want in (("open(r'%s', 'w')" % outside, False), ("import socket; socket.create_server(('127.0.0.1', 0))", False),
+                           ("open('inside', 'w')", True)):
+            task = {"id": "t", "dir": "", "accept": he.shlex.join([sys.executable, "-c", code])}
+            self.assertEqual(he.accept(task, repo)[0], want, code)
+        self.assertFalse(os.path.exists(outside))
+
     def test_flutter_greeting_answers(self):
-        import shutil
         if not shutil.which("dart"):
             self.skipTest("dart is not installed")
         good = """String greeting(int hour) {

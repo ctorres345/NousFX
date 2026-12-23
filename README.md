@@ -134,6 +134,14 @@ python3 -B plugins/via/scripts/via_eval.py
 
 [`plugins/via/evals/cases.json`](plugins/via/evals/cases.json) lists each case as a sample prompt and the behavior I expect: routing (fix now, ticket or reject), the fresh-context fallback when Gemini is missing, unattended runs that change nothing, and Via never committing. The runner checks each one on a throwaway git repo, with no model calls and nothing sent out, and prints `ok` or `FAIL` per case. `--only <id>` runs one case and `--json` prints the results as JSON. `scripts/run_checks.py` runs it too, through `test_via_eval.py`. It does not score visual quality.
 
+### Check a change to the harness
+
+```bash
+python3 -B scripts/harness_eval.py list
+```
+
+[`evals/harness/`](evals/harness/README.md) has three tiny tasks on the sample apps. The runner gives each one to a real `claude -p` with the harness version you name, scores the result and what the review gate says, and compares two versions. It uses your quota, so it is never part of `scripts/run_checks.py`.
+
 A plugin can ship hooks that run code on your machine. Via 0.4.0 has none, but read `plugins/via/` before you install a later version, especially at `project` scope, where it runs for everyone on the project. Want to add a skill of your own? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## How to use it day to day

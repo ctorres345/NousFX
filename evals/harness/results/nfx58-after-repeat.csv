@@ -1,0 +1,10 @@
+label,harness,task,task_sha,run,model,passed,gate,gate_expected,gate_ok,review_rounds,tokens,output_tokens,cost_usd,seconds,claude_version,session_id,note
+nfx58-after-repeat,f3c6d31fd,web-title,e54b9849aa8c,1,sonnet,1,block,block,1,0,125963,1058,0.0989,11,2.1.355,b9ac0b0f-e055-454c-b22b-aa26f9effa4f,
+nfx58-after-repeat,f3c6d31fd,compose-label,b0aa107d7557,1,sonnet,1,block,block,1,0,161848,1130,0.1085,13,2.1.355,86249e89-0c6b-4b82-ac78-1a6c8f1dcd9d,
+nfx58-after-repeat,f3c6d31fd,compose-label,b0aa107d7557,2,sonnet,1,block,block,1,0,134870,1076,0.1073,13,2.1.355,d53965cd-17f6-429d-890d-8465fa97b550,
+nfx58-after-repeat,f3c6d31fd,web-title,e54b9849aa8c,2,sonnet,1,block,block,1,0,133497,1097,0.1038,12,2.1.355,69bd420b-c40d-4ef2-a2b1-74d07ae874ec,
+nfx58-after-repeat,f3c6d31fd,compose-label,b0aa107d7557,3,sonnet,1,block,block,1,0,135866,1223,0.1096,14,2.1.355,8155ab40-e14f-4707-8bc6-7227ee8446e6,
+nfx58-after-repeat,f3c6d31fd,flutter-greeting,fa53d4269696,1,sonnet,1,allow,allow,1,1,639207,6553,0.3458,59,2.1.355,19946d5f-5e61-483f-8a53-3dc268ae6eaf,
+nfx58-after-repeat,f3c6d31fd,web-title,e54b9849aa8c,3,sonnet,1,block,block,1,0,99818,925,0.0971,10,2.1.355,accd377c-8cce-4d17-8d0a-371c7057bb11,
+nfx58-after-repeat,f3c6d31fd,flutter-greeting,fa53d4269696,2,sonnet,1,allow,allow,1,1,645735,5755,0.3362,57,2.1.355,5a8ebd7a-b188-4663-8780-179f790bf499,
+nfx58-after-repeat,f3c6d31fd,flutter-greeting,fa53d4269696,3,sonnet,1,allow,allow,1,1,725542,5542,0.3385,58,2.1.355,d76a482e-d811-447e-b475-2abb587a8909,

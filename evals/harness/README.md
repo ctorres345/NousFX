@@ -55,10 +55,10 @@ Agent runs vary. Two runs of 3 per task count as **the same** when, for every ta
 
 ## What a run does
 
-1. Unpacks the harness version, clears the eval home (all but its sign-in) and syncs that version into it with the version's own `nousfx_sync.py`. Your live `~/.claude` is not touched. Your local rule files are left out, and so is the drift hook, which would tell the agent to sync.
+1. Unpacks the harness version, clears the eval home (all but its sign-in and its transcripts) and syncs that version into it with the version's own `nousfx_sync.py`. Your live `~/.claude` is not touched. Your local rule files are left out, and so is the drift hook, which would tell the agent to sync.
 2. Copies the sample to a temp folder as a git repo with a local `origin`, on the branch `<prefix>/EVAL-1`.
 3. Runs `claude -p` there. The shell is sandboxed: it writes only in the copy, has no network and cannot read the live `~/.claude`. File edits outside the copy are denied. No MCP server is loaded.
-4. Runs the acceptance command, then asks that version's own gate about `gh pr create`, with the lines `attest` prints in the body.
+4. Runs the acceptance command (on macOS with no network and no writes outside the temp folder, since it may run the agent's code), then asks that version's own gate about `gh pr create`, with the lines `attest` prints in the body.
 5. Adds one row to the CSV. The full result, the diff and the gate's message go to `~/.config/nousfx/evals/logs/<label>/`.
 
 ## The CSV
@@ -67,7 +67,7 @@ Agent runs vary. Two runs of 3 per task count as **the same** when, for every ta
 |---|---|
 | `passed` | 1 when the acceptance command passed. A run that hits its time or cost cap is 0 |
 | `gate`, `gate_expected`, `gate_ok` | what the gate said, what the task expects, and 1 when they match |
-| `review_rounds` | calls of a `reviewer*` agent by the main session; 0 is normal when the task asks for no review |
+| `review_rounds` | messages in which the main session calls one `reviewer*` agent. Several in one message are the parallel passes of `simplify` and do not count. 0 is normal when the task asks for no review |
 | `tokens`, `output_tokens` | all models and subagents, cache reads and writes included |
 | `cost_usd` | the CLI's list-price estimate, a weight for comparing and not a bill |
 | `harness`, `task_sha`, `model` | what ran. `compare` refuses files whose tasks or models differ |

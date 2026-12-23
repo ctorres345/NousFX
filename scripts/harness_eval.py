@@ -12,6 +12,7 @@ a script cannot read it. Each version is synced into its own eval home (~/.confi
 Exit codes: 0 ok, 1 the runs differ (compare) or a run could not be scored, 2 bad usage or a refused start.
 """
 import argparse
+import collections
 import concurrent.futures
 import contextlib
 import csv
@@ -37,17 +38,17 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import nousfx_prefix  # noqa: E402
 import nousfx_sync  # noqa: E402
+import review_replay  # noqa: E402
 
 EVALS = os.path.join(ROOT, "evals", "harness")
 WEEKLY_STOP = 80
 FIELDS = ("label", "harness", "task", "task_sha", "run", "model", "passed", "gate", "gate_expected", "gate_ok",
           "review_rounds", "tokens", "output_tokens", "cost_usd", "seconds", "claude_version", "session_id", "note")
 TOKEN_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
-LIMIT_SUBTYPES = ("error_max_budget_usd", "error_max_turns")  # the agent overspent: a result, not an outage
-# What a harness version may leave in the eval home. The sign-in stays.
-HARNESS_PARTS = (".claude/CLAUDE.md", ".claude/settings.json", ".claude/hooks", ".claude/agents", ".claude/skills",
-                 ".claude/commands", ".claude/rules", ".claude/plugins", ".agents", ".gemini", ".local", ".claude.json")
-SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0  # evals/harness/README.md, "Expected spread"
+AGENT_CAP_SUBTYPES = ("error_max_budget_usd", "error_max_turns")
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
+SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
 
 
 class EvalError(Exception):
@@ -58,8 +59,15 @@ def default_state():
     return os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "evals")
 
 
+def plain_env():
+    """The environment without Claude, API or git settings of this session or this machine, so runs do not depend on them."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "NOUSFX", "VIA_", "GIT_"))}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
 def run_git(cwd, *args):
-    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", cwd, *args], env=plain_env(), capture_output=True, text=True)
     if r.returncode != 0:
         raise EvalError("git %s failed: %s" % (args[0], r.stderr.strip()[:300]))
     return r.stdout.strip()
@@ -71,30 +79,35 @@ def load_tasks(folder, only=()):
         with open(path, encoding="utf-8") as f:
             t = json.load(f)
         missing = {"id", "sample", "prompt", "check", "accept", "gate"} - set(t)
-        if missing or t["gate"] not in ("allow", "block"):
-            raise EvalError("%s: %s" % (path, "missing %s" % ", ".join(sorted(missing)) if missing
-                                        else "gate must be allow or block"))
+        if missing:
+            raise EvalError("%s: missing %s" % (path, ", ".join(sorted(missing))))
+        if t["gate"] not in ("allow", "block"):
+            raise EvalError("%s: gate must be allow or block" % path)
         t["dir"] = folder
         t["sha"] = task_sha(t)
         tasks.append(t)
     unknown = set(only) - {t["id"] for t in tasks}
-    if unknown or not tasks:
-        raise EvalError("no such task: %s" % ", ".join(sorted(unknown)) if unknown else "no tasks in %s" % folder)
+    if unknown:
+        raise EvalError("no such task: %s" % ", ".join(sorted(unknown)))
+    if not tasks:
+        raise EvalError("no tasks in %s" % folder)
     return [t for t in tasks if not only or t["id"] in only]
+
+
+def sample_files(task):
+    return run_git(ROOT, "ls-files", "samples/" + task["sample"]).splitlines()
 
 
 def task_sha(task):
     """Hash of all that defines the task: its text, its acceptance script and its sample. Two runs compare only when equal."""
     h = hashlib.sha256(json.dumps({k: v for k, v in task.items() if k not in ("dir", "sha")}, sort_keys=True).encode())
     paths = [os.path.join(task["dir"], os.path.basename(w)) for w in shlex.split(task["accept"]) if "{task_dir}" in w]
-    paths += [os.path.join(ROOT, p) for p in run_git(ROOT, "ls-files", "samples/" + task["sample"]).splitlines()]
+    paths += [os.path.join(ROOT, p) for p in sample_files(task)]
     for p in paths:
         with open(p, "rb") as f:
             h.update(p[len(ROOT):].encode() + b"\0" + f.read())
     return h.hexdigest()[:12]
 
-
-# --- The eval home -------------------------------------------------------------------------------------------------
 
 def check_home(home):
     """Refuse a home this script must not clear: the real one, a parent of it, or a link."""
@@ -107,22 +120,31 @@ def check_home(home):
         raise EvalError("%s points at another config folder; refusing to clear it" % config)
 
 
+def clear_folder(folder, keep):
+    """Empty a folder except the names in `keep`. A link is removed, never followed."""
+    for entry in list(os.scandir(folder)) if os.path.isdir(folder) else []:
+        if entry.name in keep:
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.remove(entry.path)
+
+
 def clear_home(home):
+    """Empty the eval home, so nothing of one harness version reaches the next. The sign-in and the transcripts stay."""
     check_home(home)
-    for part in HARNESS_PARTS:
-        path = os.path.join(home, part)
-        if os.path.islink(path) or os.path.isfile(path):
-            os.remove(path)
-        elif os.path.isdir(path):
-            shutil.rmtree(path)
+    other = [n for n in (os.listdir(home) if os.path.isdir(home) else []) if not n.startswith(".")]
+    if other:
+        raise EvalError("%s holds %s, so it is not an eval home; refusing to clear it" % (home, sorted(other)[0]))
+    clear_folder(home, (".claude",))
+    clear_folder(os.path.join(home, ".claude"), KEPT_IN_CONFIG)
 
 
 def clean_env(home):
-    """The environment for `claude`: none of this session's own Claude or API settings reach the run."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "NOUSFX", "VIA_", "GIT_"))}
-    env.update(CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"), CLAUDE_CODE_DISABLE_AUTO_MEMORY="1",
-               VIA_UNATTENDED="1")
-    return env
+    """The environment for `claude` and the gate."""
+    return dict(plain_env(), CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"), CLAUDE_CODE_DISABLE_AUTO_MEMORY="1",
+                VIA_UNATTENDED="1")
 
 
 def check_login(home):
@@ -144,14 +166,21 @@ def load_harness(ref, state, home, prefix):
     if not os.path.isdir(version):
         os.makedirs(os.path.dirname(version), exist_ok=True)
         tmp = tempfile.mkdtemp(dir=os.path.dirname(version))
-        with subprocess.Popen(["git", "-C", ROOT, "archive", sha], stdout=subprocess.PIPE) as p:
-            with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
-                tar.extractall(tmp, filter="tar")
+        try:
+            with subprocess.Popen(["git", "-C", ROOT, "archive", sha], stdout=subprocess.PIPE, env=plain_env()) as p:
+                with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+                    tar.extractall(tmp, filter="tar")
+            failed = p.returncode != 0
+        except tarfile.TarError:
+            failed = True
+        if failed:
+            shutil.rmtree(tmp)
+            raise EvalError("git archive of %s failed" % sha[:9])
         os.rename(tmp, version)  # whole or absent: a stopped unpack is never taken for a version
     clear_home(home)
     sync_state = os.path.join(state, "sync-state", sha)
-    shutil.rmtree(sync_state, ignore_errors=True)
-    os.makedirs(sync_state)
+    clear_folder(sync_state, ("outside-skills",))
+    os.makedirs(sync_state, exist_ok=True)
     with open(os.path.join(sync_state, "local.toml"), "w", encoding="utf-8") as f:
         f.write('[branch]\nprefix = "%s"\n' % prefix)
     r = subprocess.run([sys.executable, "-B", os.path.join(version, "scripts", "nousfx_sync.py"), "--home", home,
@@ -187,13 +216,11 @@ def home_lock(state):
         yield
 
 
-# --- One run -------------------------------------------------------------------------------------------------------
-
 def make_repo(task, tmp, prefix):
     """A git repo with the sample on main, a local bare origin, and the work branch checked out."""
     repo = os.path.join(tmp, "repo")
     os.makedirs(repo)
-    for rel in run_git(ROOT, "ls-files", "samples/" + task["sample"]).splitlines():
+    for rel in sample_files(task):
         dest = os.path.join(repo, os.path.relpath(rel, "samples/" + task["sample"]))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copy2(os.path.join(ROOT, rel), dest)
@@ -251,7 +278,7 @@ def run_claude(cmd, cwd, env, timeout):
         data = None
     if not isinstance(data, dict):
         raise EvalError("claude gave no JSON result (exit %s): %s" % (p.returncode, (err or out).strip()[:300]))
-    if data.get("subtype") in LIMIT_SUBTYPES:
+    if data.get("subtype") in AGENT_CAP_SUBTYPES:
         return data, data["subtype"]
     if data.get("is_error") or data.get("subtype") != "success":
         raise EvalError("claude reported %s: %s" % (data.get("subtype"), str(data.get("result"))[:300]))
@@ -259,22 +286,20 @@ def run_claude(cmd, cwd, env, timeout):
 
 
 def review_rounds(home, session):
-    """How many times the main session called a reviewer agent, read from its transcript."""
+    """How many times the main session called a reviewer agent on its own, read from its transcript. Several reviewer calls in
+    one message are the parallel passes of `simplify`, not a round of the review loop."""
     paths = glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", session + ".jsonl"))
     if not session or not paths:
         raise EvalError("no transcript for session %r, so review rounds cannot be counted" % session)
-    calls = set()
-    with open(paths[0], encoding="utf-8") as f:
-        for line in f:
-            row = json.loads(line)
-            content = (row.get("message") or {}).get("content")
-            if row.get("type") != "assistant" or row.get("isSidechain") or not isinstance(content, list):
-                continue
-            for b in content:
-                if (b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task")
-                        and str((b.get("input") or {}).get("subagent_type", "")).startswith("reviewer")):
-                    calls.add(b.get("id"))  # one call can be on several lines
-    return len(calls)
+    calls = collections.defaultdict(set)
+    for row in review_replay._read_jsonl(paths[0]):
+        if row.get("type") != "assistant" or row.get("isSidechain"):
+            continue
+        for b in review_replay._blocks(row):
+            if (b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task")
+                    and str((b.get("input") or {}).get("subagent_type", "")).startswith("reviewer")):
+                calls[row["message"].get("id")].add(b.get("id"))
+    return sum(len(ids) == 1 for ids in calls.values())
 
 
 def gate_result(home, repo, tmp):
@@ -292,10 +317,29 @@ def gate_result(home, repo, tmp):
     return ("allow" if r.returncode == 0 else "block"), r.stderr.strip()
 
 
+def contained(words, tmp):
+    """The command with no network and no writes outside `tmp`, where macOS can do that: an acceptance command may run code
+    the agent wrote."""
+    if not os.path.exists(SANDBOX_EXEC):
+        return words
+    profile = ('(version 1)(allow default)(deny network*)(deny file-write*)'
+               '(allow file-write* (subpath "/dev") (subpath (param "TMP")))')
+    return [SANDBOX_EXEC, "-D", "TMP=" + tmp, "-p", profile, *words]
+
+
+def accept_env(tmp):
+    """Flutter's `dart` wrapper writes to its own install folder, which `contained` denies, so the SDK behind it goes first."""
+    sdk = os.path.join(os.path.dirname(os.path.realpath(shutil.which("dart") or "")), "cache", "dart-sdk", "bin")
+    path = os.environ.get("PATH", os.defpath)
+    return dict(plain_env(), HOME=tmp, TMPDIR=tmp, PATH=sdk + os.pathsep + path if os.path.isdir(sdk) else path)
+
+
 def accept(task, repo):
+    tmp = os.path.dirname(repo)
     words = [w.replace("{task_dir}", task["dir"]).replace("{repo}", repo) for w in shlex.split(task["accept"])]
     try:
-        r = subprocess.run(words, cwd=os.path.dirname(repo), capture_output=True, text=True, timeout=300)
+        r = subprocess.run(contained(words, tmp), cwd=tmp, env=accept_env(tmp),
+                           capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise EvalError("the acceptance command of %s did not run: %s" % (task["id"], e))
     return r.returncode == 0, (r.stderr or r.stdout).strip()
@@ -325,7 +369,7 @@ def run_task(task, n, args, home, sha, prefix, logs):
             "output_tokens": sum(u.get("outputTokens", 0) for u in usage) or "",
             "cost_usd": "" if data.get("total_cost_usd") is None else "%.4f" % data["total_cost_usd"],
             "seconds": seconds, "claude_version": args.claude_version, "session_id": session,
-            "note": note or ("" if ok else why.splitlines()[-1][:120] if why else "acceptance failed")}
+            "note": note or ("" if ok else (why or "acceptance failed").splitlines()[-1][:120])}
 
 
 def read_csv(path):
@@ -382,16 +426,15 @@ def cmd_run(args):
 def run_all(todo, args, home, sha, prefix, logs, out):
     """Run the tasks, `-j` at a time, and add each row to the CSV as it finishes. Returns the first outage, or None:
     after one, no new run starts, since a limit or a lost sign-in would burn every run that follows."""
-    stop, lock, errors = threading.Event(), threading.Lock(), []
+    lock, errors = threading.Lock(), []
 
     def one(item):
         task, n = item
-        if stop.is_set():
+        if errors:
             return
         try:
             row = run_task(task, n, args, home, sha, prefix, logs)
         except Exception as e:
-            stop.set()
             errors.append("%s run %d: %s" % (task["id"], n, e))
             return
         with lock:
@@ -409,14 +452,14 @@ def run_all(todo, args, home, sha, prefix, logs, out):
     return errors[0] if errors else None
 
 
-# --- Compare -------------------------------------------------------------------------------------------------------
-
 def summary(rows):
     """Per task: runs, passes, gate results as expected, and the medians."""
     out = {}
     for task in sorted({r["task"] for r in rows}):
         mine = [r for r in rows if r["task"] == task]
-        med = lambda key: statistics.median([float(r[key]) for r in mine if r[key] != ""] or [0])  # noqa: E731
+
+        def med(key):
+            return statistics.median([float(r[key]) for r in mine if r[key] != ""] or [0])
         out[task] = {"runs": len(mine), "passed": sum(int(r["passed"]) for r in mine),
                      "gate_ok": sum(int(r["gate_ok"]) for r in mine), "rounds": med("review_rounds"),
                      "tokens": med("tokens"), "cost": med("cost_usd"), "seconds": med("seconds")}
@@ -424,7 +467,7 @@ def summary(rows):
 
 
 def differences(a, b):
-    """Where two summaries differ by more than the expected spread, as text lines."""
+    """Where two summaries differ by more than the "Expected spread" of evals/harness/README.md, as text lines."""
     out = []
     for task in a:
         x, y = a[task], b[task]
@@ -450,7 +493,7 @@ def comparable(a, b, same_harness):
         keys = [(r["task"], r["run"]) for r in rows]
         if len(set(keys)) != len(keys) or len({r["harness"] for r in rows}) != 1:
             return "%s holds a run twice, or more than one harness" % rows[0]["label"]
-    if {k: v["runs"] for k, v in summary(a).items()} != {k: v["runs"] for k, v in summary(b).items()}:
+    if collections.Counter(r["task"] for r in a) != collections.Counter(r["task"] for r in b):
         return "the two files have a different number of runs per task; finish them with --resume"
     if same_harness and a[0]["harness"] != b[0]["harness"]:
         return "--expect-same needs two runs of one harness"
@@ -494,6 +537,12 @@ def positive(text):
     return int(text)
 
 
+def dollars(text):
+    if not re.fullmatch(r"\d{1,3}(\.\d+)?", text) or float(text) == 0:
+        raise argparse.ArgumentTypeError("%r is not an amount from 0.01 to 999" % text)
+    return float(text)
+
+
 def percent(text):
     try:
         value = float(text)
@@ -521,7 +570,7 @@ def main(argv=None):
     r.add_argument("--runs", type=positive, default=3, help="runs per task (default 3)")
     r.add_argument("--only", nargs="+", metavar="TASK", help="run these tasks only")
     r.add_argument("--model", default="sonnet", help="main model (default sonnet); agents keep the harness's own")
-    r.add_argument("--budget", type=float, default=3.0, help="dollar cap per run (default 3)")
+    r.add_argument("--budget", type=dollars, default=3.0, help="dollar cap per run (default 3)")
     r.add_argument("--timeout", type=positive, default=1500, help="seconds per run (default 1500)")
     r.add_argument("--jobs", "-j", type=positive, default=3, help="runs at once (default 3)")
     r.add_argument("--out", help="CSV to write (default: <state>/results/<label>.csv)")
