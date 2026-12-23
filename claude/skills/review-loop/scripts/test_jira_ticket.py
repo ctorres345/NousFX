@@ -117,7 +117,8 @@ class Pap77(Base):
     def test_criteria_that_parse_pass(self):
         good = doc(heading("Acceptance criteria"), bullets([text("[ ] Works. Proof: "), text("true", "code")]))
         code, out, err = self.cli(prove, "lint", "--jira", "PAP-77", stub=Stub((0, reply(good))))
-        self.assertEqual((code, out), (0, "  command: true\n1 Proof: line(s) OK\n"), err)
+        self.assertEqual((code, out), (0, "  command: true\n1 Proof: line(s) OK\n"
+                                       f"--expect {prove.proofs_sha([('command', 'true')])}\n"), err)
 
 
 class SameTable(Base):
@@ -204,12 +205,45 @@ class FetchFailure(Base):
             self.assertEqual((code, out), (2, ""))
             self.assertIn("Acceptance criteria", err)
 
+    def test_a_malformed_node_is_refused(self):
+        for bad in ({"type": "paragraph", "content": [{"marks": [{"type": "code"}], "type": "text"}]}, {"content": []}):
+            self.refused(Stub((0, reply(doc(bad)))), "a shape this script cannot read")
+
     def test_the_key_and_a_file_together_are_refused(self):
         stub = Stub()
+        self.assertEqual(self.cli(prove, "lint", "x.md", "--jir", "PAP-77", stub=stub)[0], 2)
+        self.assertEqual(self.cli(failure_modes, "list", "x.md", "--jir", "PAP-77", stub=stub)[0], 2)
         self.assertEqual(self.cli(prove, "lint", "x.md", "--jira", "PAP-77", stub=stub)[0], 2)
         self.assertEqual(self.cli(prove, "lint", stub=stub)[0], 2)
         self.assertEqual(self.cli(failure_modes, "check", "--jira", "PAP-77", "t.md", "x.md", stub=stub)[0], 2)
         self.assertEqual(stub.calls, [])
+
+
+class Expect(Base):
+    """`run` and `base-check` start only the proofs that `lint` listed: the ticket can change in between."""
+
+    def ticket(self, command):
+        return Stub((0, reply(doc(heading("Acceptance criteria"), bullets([text("a. Proof: "), text(command, "code")])))))
+
+    def test_a_proof_edited_after_lint_never_starts(self):
+        _, out, _ = self.cli(prove, "lint", "--jira", "PAP-77", stub=self.ticket("true"))
+        expect = out.splitlines()[-1].split()
+        for cmd in (["run"], ["base-check", "--base", "HEAD"]):
+            for more, stub in ((expect, self.ticket("false")), ([], self.ticket("true"))):
+                with self.subTest(cmd=cmd, more=more), mock.patch.object(prove, "load_gate"), \
+                        mock.patch.object(prove, "prepare", side_effect=AssertionError("went on")), \
+                        mock.patch.object(prove, "base_commit", side_effect=AssertionError("went on")):
+                    code, out, err = self.cli(prove, *cmd, "--jira", "PAP-77", *more, stub=stub)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("lint --jira PAP-77", err)
+
+    def test_the_proofs_lint_listed_go_on(self):
+        _, out, _ = self.cli(prove, "lint", "--jira", "PAP-77", stub=self.ticket("true"))
+        with mock.patch.object(prove, "load_gate"), \
+                mock.patch.object(prove, "prepare", side_effect=prove.Refused("reached prepare")):
+            _, _, err = self.cli(prove, "run", "--jira", "PAP-77", *out.splitlines()[-1].split(),
+                                 stub=self.ticket("true"))
+        self.assertIn("reached prepare", err)
 
 
 class Request(Base):
@@ -288,6 +322,31 @@ class Markdown(unittest.TestCase):
                             ("```", "\\```\n")):
             with self.subTest(typed=typed):
                 self.assertEqual(self.md(para(text(typed))), want)
+
+    def test_a_line_break_character_inside_text_starts_no_line(self):
+        for sep in ("\r\n", "\r", "\u2028", "\x0b", "\x85"):
+            with self.subTest(sep=sep):
+                self.assertEqual(self.md(para(text(f"a{sep}## Next"))), "a ## Next\n")
+                self.assertEqual(self.md(para(text(f"a{sep}-k b", "code"))), "`a -k b`\n")
+                self.assertEqual(self.md({"type": "codeBlock", "content": [text(f"a{sep}b")]}), "```\na\nb\n```\n")
+                self.assertEqual(self.md(para({"type": "status", "attrs": {"text": f"a{sep}b"}})), "a b\n")
+
+    def test_a_task_that_holds_blocks_keeps_its_text(self):
+        self.assertEqual(self.md({"type": "taskList", "content": [
+            {"type": "blockTaskItem", "attrs": {"state": "TODO"}, "content": [para(text("a"))]}]}), "* [ ] a\n")
+
+    def test_a_node_with_no_rule_beside_text_drops_none_of_it(self):
+        def task(*nodes):
+            return self.md({"type": "taskList", "content": [
+                {"type": "taskItem", "attrs": {"state": "TODO"}, "content": list(nodes)}]})
+        self.assertEqual(task(text("a. Proof: "), text("false", "code"), {"type": "mediaInline", "attrs": {}}),
+                         "* [ ] a. Proof: `false`[mediaInline]\n")
+        self.assertEqual(task(text("a"), para(text("b"))), "* [ ] a\n  b\n")
+
+    def test_a_line_break_in_a_task_starts_no_heading(self):
+        self.assertEqual(self.md({"type": "taskList", "content": [
+            {"type": "taskItem", "content": [text("a"), {"type": "hardBreak"}, text("## x")]}]}),
+            "* [ ] a  \n  \\## x\n")
 
     def test_an_unknown_block_keeps_its_text(self):
         self.assertEqual(self.md({"type": "newThing", "content": [para(text("a"))]}), "a\n")

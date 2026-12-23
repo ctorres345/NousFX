@@ -15,6 +15,7 @@ Jira's REST API returns the description as ADF (a JSON tree). `markdown` writes 
 (`*` bullets, `\\[ \\]`), so both parsers read the same text from a key as from a saved file.
 """
 import base64
+import itertools
 import json
 import re
 import subprocess
@@ -33,6 +34,7 @@ CURL_CAUSES = {6: "cannot reach Jira (no DNS answer; offline?)", 7: "cannot reac
 
 BLOCK_START = re.compile(r"^(\s*)(#{1,6}(?=\s|$)|[-+*](?=\s|$)|>|```|~~~|\|)")
 NUMBER_START = re.compile(r"^(\s*\d{1,9})([.)])(?=\s|$)")
+LINE_BREAK = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 WRAP = {"strong": "**", "em": "*", "strike": "~~"}
 
 
@@ -108,7 +110,7 @@ def description(key):
     adf = fetch(key)
     try:
         text = markdown(adf or {})
-    except (AttributeError, TypeError, ValueError, RecursionError):
+    except (AttributeError, LookupError, TypeError, ValueError, RecursionError):
         raise refuse(f"{key}'s description has a shape this script cannot read") from None
     if not text.strip():
         raise refuse(f"{key} has no description")
@@ -161,10 +163,9 @@ def block(node):
     if kind == "heading":
         return "#" * attrs.get("level", 1) + " " + inline(content)
     if kind == "paragraph":
-        return "\n".join(NUMBER_START.sub(r"\1\\\2", BLOCK_START.sub(r"\1\\\2", ln))
-                         for ln in inline(content).split("\n"))
+        return escaped(content)
     if kind == "codeBlock":
-        code = "".join(n.get("text", "") for n in content)
+        code = LINE_BREAK.sub("\n", "".join(n.get("text", "") for n in content))
         fence = "`" * max([3] + [len(run_) + 1 for run_ in re.findall(r"`{3,}", code)])
         return f"{fence}{attrs.get('language') or ''}\n{code}\n{fence}"
     if kind in ("bulletList", "orderedList", "taskList", "decisionList"):
@@ -176,8 +177,22 @@ def block(node):
     if kind == "table":
         return table(content)
     if content:
-        return blocks(content) if any(n["type"] not in INLINE for n in content) else inline(content)
+        return mixed(content)
     return f"[{kind}]"
+
+
+def mixed(content, gap="\n\n"):
+    """The text of a node that can hold blocks or inline nodes. Next to text, a node of an unknown type counts as a
+    block only when it has content, so neither its text nor its neighbours' is dropped."""
+    if not any(n["type"] in INLINE for n in content):
+        return blocks(content, gap)
+    runs = itertools.groupby(content, lambda n: bool(n.get("content")))
+    return gap.join(blocks(run_, gap) if is_block else escaped(run_) for is_block, run_ in runs)
+
+
+def escaped(nodes):
+    """Inline nodes as text in which no line reads as a heading, a list item, a quote, a fence or a table row."""
+    return "\n".join(NUMBER_START.sub(r"\1\\\2", BLOCK_START.sub(r"\1\\\2", ln)) for ln in inline(nodes).split("\n"))
 
 
 def item(node, parent, number):
@@ -186,11 +201,10 @@ def item(node, parent, number):
     if node["type"] == parent:
         return indent(block(node), "  ", "  ")
     marker = f"{number}. " if parent == "orderedList" else "* "
-    if node["type"] == "taskItem":
-        done = (node.get("attrs") or {}).get("state") == "DONE"
-        return indent(inline(content), marker + ("[x] " if done else "[ ] "), "  ")
-    text = blocks(content, "\n") if node["type"] == "listItem" else inline(content)
-    return indent(text, marker, " " * len(marker))
+    rest = " " * len(marker)
+    if parent == "taskList":
+        marker += "[x] " if (node.get("attrs") or {}).get("state") == "DONE" else "[ ] "
+    return indent(mixed(content, "\n"), marker, rest)
 
 
 def table(rows):
@@ -216,7 +230,7 @@ def inline(nodes):
             code.append(node["text"])
             continue
         if code:
-            out.append(code_span(" ".join("".join(code).split("\n"))))
+            out.append(code_span(flat("".join(code))))
             code = []
         if node is None:
             break
@@ -226,8 +240,13 @@ def inline(nodes):
             out.append("  \n")
         else:
             attrs = node.get("attrs") or {}
-            out.append(str(attrs.get(INLINE.get(node["type"]) or "text") or f"[{node['type']}]"))
+            out.append(flat(str(attrs.get(INLINE.get(node["type"]) or "text") or f"[{node['type']}]")))
     return "".join(out)
+
+
+def flat(text):
+    """`text` on one line, for every character str.splitlines breaks at: the parsers read the result with it."""
+    return LINE_BREAK.sub(" ", text)
 
 
 def code_span(code):
@@ -236,7 +255,7 @@ def code_span(code):
 
 
 def styled(text, marks):
-    text = text.replace("\n", " ").replace("[", "\\[").replace("]", "\\]")
+    text = flat(text).replace("[", "\\[").replace("]", "\\]")
     core = text.strip()
     if not core:
         return text

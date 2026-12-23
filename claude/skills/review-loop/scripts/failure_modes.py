@@ -205,7 +205,7 @@ def main(argv=None):
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(errors="backslashreplace")
     argv = sys.argv[1:] if argv is None else argv
-    jira = any(a.split("=")[0] == "--jira" for a in argv)
+    jira = any(a.startswith("--j") for a in argv)
 
     def source(p):
         if not jira:

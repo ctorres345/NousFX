@@ -10,8 +10,9 @@ Python only, standard library only; runs the same on macOS and Windows.
 
 Each takes `--jira KEY` in place of LIST (NFX-284): it reads the "Acceptance criteria" section of that Jira ticket
 through jira_ticket.py, with line 1 the section's heading, so no hand copy is checked instead of the ticket. A
-fetch that fails exits 2 with its cause. `lint --jira` also lists the proofs it read: they come from Jira, so read
-them before `run` or `base-check` runs them.
+fetch that fails exits 2 with its cause. `lint --jira` also lists the proofs it read and prints `--expect HASH`: read
+them, then pass that option to `run` and `base-check`. With --jira both refuse without it, or when the proofs in
+Jira are not the ones listed, so a proof edited after the reading never starts.
 
 LIST is a Markdown file taken from the ticket's acceptance criteria (a PR table's cells have no `Proof:` prefix, so
 they are not read). Every line with `Proof:` is one proof:
@@ -297,6 +298,14 @@ def read_list(args):
     return proofs, proofs_sha(proofs)
 
 
+def refuse_unread(args, sha):
+    """Refused unless --expect names these proofs. With --jira it is required: whoever edits the ticket writes the
+    commands, and the ticket is fetched again after `lint` listed them."""
+    if sha != args.expect and (args.jira is not None or args.expect is not None):
+        raise Refused("these are not proofs you have read: --expect is missing or names others. Run `prove.py lint "
+                      f"--jira {args.jira or 'KEY'}`, read the proofs and pass the --expect it prints")
+
+
 def split(proofs):
     """(commands, manual): the texts of the proofs `run` runs (guards included) and of the manual ones."""
     return ([t for kind, t in proofs if kind in RUNS], [t for kind, t in proofs if kind == "manual"])
@@ -457,6 +466,7 @@ def base_check(args):
     proofs, problems = parse(text)
     if problems:
         raise Refused(problems[0])
+    refuse_unread(args, proofs_sha(proofs))
     lines = proof_lines(text)
     gate = load_gate()
     try:
@@ -522,6 +532,7 @@ def run(args):
     if args.timeout < 1:
         raise Refused("--timeout must be at least 1 second")
     proofs, sha = read_list(args)
+    refuse_unread(args, sha)
     branch, tree = prepare(gate, cwd)
     base = None if args.base is None else base_commit(cwd, args.base)
     try:
@@ -600,17 +611,23 @@ def lint(args):
         for kind, proof in proofs:
             print(f"  {kind}: {proof}")
     print(f"{len(proofs)} Proof: line(s) OK")
+    if args.jira is not None:
+        print(f"--expect {proofs_sha(proofs)}")
     return 0
 
 
 def build_parser(jira=False):
-    """`jira`: --jira is on the command line, so there is no LIST. An optional LIST would not do: argparse before
+    """`jira`: --jira (or a prefix argparse takes for it) is on the command line, so there is no LIST. An optional LIST would not do: argparse before
     3.13 then rejects `run --base HASH LIST`."""
     def source(p):
         if not jira:
             p.add_argument("list")
         p.add_argument("--jira", metavar="KEY", help="read the ticket's acceptance criteria from Jira, in place of "
                        "the list file (NFX-284)")
+
+    def expect(p):
+        p.add_argument("--expect", metavar="HASH", help="run only the proofs `lint --jira` listed with this hash; "
+                       "required with --jira (NFX-284)")
 
     parser = argparse.ArgumentParser(prog="prove.py", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -619,6 +636,7 @@ def build_parser(jira=False):
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per proof (default 600)")
     p.add_argument("--base", help="also run each command proof in a clone at this commit and flag the ones that "
                    "pass there (NFX-213)")
+    expect(p)
     p.set_defaults(fn=run)
     p = sub.add_parser("attest", help="print the AC-Proof line for a valid stamp")
     source(p)
@@ -631,6 +649,7 @@ def build_parser(jira=False):
     source(p)
     p.add_argument("--base", required=True, help="the commit to check against, e.g. the default branch HEAD")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per proof (default 600)")
+    expect(p)
     p.set_defaults(fn=base_check)
     return parser
 
@@ -640,7 +659,7 @@ def main(argv=None):
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(errors="backslashreplace")
     argv = sys.argv[1:] if argv is None else argv
-    args = build_parser(any(a.split("=")[0] == "--jira" for a in argv)).parse_args(argv)
+    args = build_parser(any(a.startswith("--j") for a in argv)).parse_args(argv)
     try:
         return args.fn(args)
     except Refused as e:
