@@ -1182,6 +1182,7 @@ class WaveSwitchCloud(Fixture):
         clear, = self.hooks["SessionStart"]
         self.assertEqual((switch["matcher"], clear["matcher"]), ("Bash|PowerShell", "clear"))
         self.assertEqual(switch["hooks"], clear["hooks"])
+        self.assertNotIn("--allow-override", switch["hooks"][0]["command"], "cloud has no ask rules")
 
     def test_both_guards_let_it_run_only_with_a_copy_and_no_global_hook(self):
         home = os.path.join(self.tmp, "guard home")

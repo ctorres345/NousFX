@@ -77,7 +77,7 @@ Sync registers `~/.claude/hooks/context_warn.py` on `PostToolUse` and `UserPromp
 
 Sync registers `~/.claude/hooks/wave_switch.py` on `PreToolUse` (`Bash|PowerShell`) and on `SessionStart` for `/clear`. One ticket per session: when a session that worked `cesar/NFX-1` moves to `cesar/NFX-2` with `git switch`, `git checkout` or `git branch -m`, the command is blocked and Claude is told to run `/handoff` and start a new session. Main, the same ticket, `<KEY>-shots` and branches without a ticket name pass, and `/clear` starts over.
 
-- A session's tickets are the ticket branches it moved to. The branch a checkout was already on counts only after the session commits or pushes there, so a fresh session that opens on the last ticket's branch can leave it.
+- A session's tickets are the ticket branches it moved to, committed to or pushed. The branch a checkout was already on counts only after the session commits or pushes there, so a fresh session that opens on the last ticket's branch can leave it.
 - Subagents are ignored. `bash -c`, scripts, `git switch -`, `git worktree add` and `gh pr checkout` are not looked into, and any error lets the command run.
 - To keep both tickets in one session, put `NOUSFX_SAME_SESSION=1` right before the git command (Bash only). The hook asks me, and sync writes an ask rule for it too. It stays blocked under `bypassPermissions` or `VIA_UNATTENDED`.
 - Cloud: `project-setup` copies and registers it like the context size warning, and a repo that is already set up needs `project-setup` again for the registration. Cloud has no ask rules, so it has no override: a real exception means a new thread.

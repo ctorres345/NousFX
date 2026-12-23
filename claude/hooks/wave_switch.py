@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Stop a session that worked one ticket from starting a second one in the same context (NFX-187).
 
-    python3 -I -B wave_switch.py     # PreToolUse on Bash and PowerShell, and SessionStart on `clear`
+    python3 -I -B wave_switch.py [--allow-override]     # PreToolUse on Bash and PowerShell, SessionStart on `clear`
 
 One ticket per session (the wave rule, `handoff` skill). A command that moves to another ticket's branch (`git switch`,
 `git checkout`, or `git branch -m` on the current branch) exits 2 and asks for /handoff and a new session. A ticket
 branch is `<prefix>/<KEY>` with the `[branch] prefix` of ~/.config/nousfx/local.toml, or any prefix without one. Main,
-the same key, `<KEY>-shots` and any other name pass.
+the same key, a legacy `<KEY>-shots` and any other name pass.
 
-A session's tickets are the ticket branches it moved to, seen as the checked-out branch on a later call, so a switch that
-failed leaves no trace. The branch a checkout was already on when the session first saw it counts only once the session
+A session's tickets are the ticket branches it commits to or pushes, and those it moved to, seen as the checked-out
+branch on a later call, so a switch that failed leaves no trace. The branch a checkout was already on when the session first saw it counts only once the session
 commits or pushes there: a fresh session often opens on the last ticket's branch and must be able to leave it.
 Subagent calls (`agent_id`) neither block nor count. `/clear` starts over.
 
 Override: `NOUSFX_SAME_SESSION=1` right before that git command. The hook then asks the user, besides sync's ask rule
-(nousfx_deny.py), and still blocks when nobody can answer. Only the copy in ~/.claude/hooks takes it: a repo copy runs in
-cloud sessions, which have no ask rules.
+(nousfx_deny.py), and still blocks when nobody can answer. Only a hook run with --allow-override takes it: sync
+registers it so, and project-setup does not, because cloud sessions have no ask rules.
 
 A safety net, not a gate: scripts, `bash -c`, `git switch -`, names built from variables, `git worktree add` and
 `gh pr checkout` are not looked into, and any error exits 0. State is empty files, one folder per session, in
@@ -37,7 +37,7 @@ try:
 except ImportError:
     tomllib = None
 
-BRANCH_KEY = r"[A-Z][A-Z0-9]+-\d+"  # as in review-gate.py
+BRANCH_KEY = r"[A-Z][A-Z0-9]+-\d+"
 PREFIX_VALID = re.compile(r"[a-z0-9][a-z0-9-]*")
 STATE = (".local", "state", "nousfx", "wave-switch")
 STATE_DAYS = 30
@@ -45,8 +45,7 @@ MAX_COMMAND = 100_000
 OVERRIDE = "NOUSFX_SAME_SESSION=1"
 HANDOFF_PATH = (".agents", "skills", "handoff", "scripts", "handoff_path.py")
 GIT_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
-NEW_BRANCH = {"switch": {"-c", "-C", "--create", "--force-create", "--orphan"}, "checkout": {"-b", "-B", "--orphan"}}
-RENAME = {"-m", "-M", "--move"}
+NEW_BRANCH = {"switch": ("cC", {"--create", "--force-create", "--orphan"}), "checkout": ("bB", {"--orphan"})}
 BLOCK = ("Blocked: this session already worked {old}, and this command starts {new}. One ticket per session: run /handoff, "
          "then start a new session with: continue from {note}. Only the user can decide to keep both tickets in this "
          "session (NousFX docs/sync.md, \"Ticket switch\").")
@@ -72,11 +71,22 @@ def branch_prefix(home):
         return None
 
 
-def git(cwd, *args):
-    """git's output, or "" when it fails."""
+def head(folder):
+    """(top folder, branch) of the checkout that holds `folder`: no branch when HEAD is detached, two empty strings without
+    a repo or a first commit. The full ref name, because the short one changes when a tag has the same name."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, encoding="utf-8", timeout=3, env=env)
-    return r.stdout.strip() if r.returncode == 0 else ""
+    r = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel", "--symbolic-full-name", "HEAD"],
+                       capture_output=True, encoding="utf-8", timeout=3, env=env)
+    if r.returncode != 0:
+        return "", ""
+    top, ref = r.stdout.splitlines()
+    return top, ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+
+
+def is_branch(folder, name):
+    r = subprocess.run(["git", "-C", folder, "show-ref", "--verify", "--quiet", f"refs/heads/{name}"], capture_output=True,
+                       timeout=3)
+    return r.returncode == 0
 
 
 def git_call(parser, words):
@@ -98,62 +108,83 @@ def git_call(parser, words):
 
 
 def target(sub, args, current):
-    """The branch that `git <sub> <args>` checks out or renames `current` to, or None."""
+    """(branch, maybe a file) that `git <sub> <args>` checks out or renames `current` to, or None. Only a plain
+    `git checkout <name>` leaves open which of the two it is."""
     names = [a for a in args if not a.startswith("-")]
+
+    def has(letters, *words):
+        return any(a in words or re.match(f"-[a-zA-Z]*[{letters}]", a) for a in args)
+
     if sub == "branch":
-        if not RENAME.intersection(args) or not names or len(names) == 2 and names[0] != current:
+        if not has("mM", "--move") or not names or len(names) == 2 and names[0] != current:
             return None
-        return names[-1]
+        return names[-1], False
     if sub not in NEW_BRANCH:
         return None
+    letters, words = NEW_BRANCH[sub]
     for k, arg in enumerate(args):
-        flag, eq, value = arg.partition("=")
-        if flag in NEW_BRANCH[sub]:
-            return value if eq else "".join(args[k + 1:k + 2])
-    if len(names) != 1 or {"-d", "--detach"}.intersection(args):  # more names: checkout restores files
+        flag, _, value = arg.partition("=")
+        short = re.match(f"-[a-zA-Z]*?[{letters}](.*)", arg)
+        if short or flag in words:
+            return (short.group(1) if short else value) or "".join(args[k + 1:k + 2]), False
+    # `git checkout <branch> <file>` and `git checkout -- <file>` restore the file
+    if len(names) != 1 or has("d", "--detach") or "--" in args[:-1]:
         return None
-    if any(a == "-t" or a.startswith("--track") for a in args):
-        return names[0].partition("/")[2]  # origin/<branch> makes <branch>
-    return names[0]
+    if has("t", "--track", "--track=direct", "--track=inherit"):
+        _remote, _, branch = names[0].partition("/")
+        return branch, False
+    return names[0], sub == "checkout"
+
+
+def works_on(sub, args, current):
+    """Whether `git commit` or `git push` with these arguments is work on `current`: a push that deletes, or that names
+    only other branches, is not. A ref built from a variable counts."""
+    if "--dry-run" in args or sub == "push" and {"-n", "-d", "--delete"}.intersection(args):
+        return False
+    refs = [a for a in args if not a.startswith("-")][1:] if sub == "push" else []
+    sources = [ref.lstrip("+").partition(":")[0] for ref in refs]
+    return not refs or any("$" in s or "`" in s or s in ("HEAD", "@", current, f"refs/heads/{current}") for s in sources)
 
 
 class Session:
-    """What this session did, as empty files: `seen <checkout> <key>` is the branch a checkout was on at first sight,
-    `on <key>` a ticket the session worked. Reads never fail; `save` writes what this call added."""
+    """What this session did, as empty files: `seen <checkout> <key>` is a ticket (`-` for none) a checkout was on,
+    `on <key>` a ticket the session worked. `doing` holds the tickets of this command's commits and pushes, which count
+    only if the command is sure to run, not when the user is asked first. Reads never fail; `save` writes what this call added."""
 
     def __init__(self, home, session_id):
         self.root = os.path.join(home, *STATE)
         self.folder = os.path.join(self.root, hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32])
         try:
-            self.saved = set(os.listdir(self.folder))
+            self.saved = frozenset(os.listdir(self.folder))
         except OSError:
-            self.saved = set()
-        self.new = set()
+            self.saved = frozenset()
+        self.names = set(self.saved)
+        self.doing = set()
 
     def tickets(self):
-        return sorted(name[3:] for name in self.saved | self.new if name.startswith("on "))
-
-    def work(self, key):
-        if key:
-            self.new.add(f"on {key}")
+        return {name[3:] for name in self.names if name.startswith("on ")} | self.doing
 
     def observe(self, top, key):
-        """Note that the checkout `top` is on `key` ("" for no ticket branch)."""
+        """Note that the checkout `top` is on `key` ("" for no ticket branch). It is the session's ticket once the checkout
+        was seen on something else."""
         seen = f"seen {hashlib.sha256(top.encode('utf-8')).hexdigest()[:16]} "
-        first = next((name for name in self.saved | self.new if name.startswith(seen)), None)
-        if first is None:
-            self.new.add(seen + key)
-        elif first != seen + key:
-            self.work(key)
+        before = {name for name in self.names if name.startswith(seen)}
+        now = seen + (key or "-")
+        self.names.add(now)
+        if key and before - {now}:
+            self.names.add(f"on {key}")
 
-    def save(self):
-        if not self.new - self.saved:
+    def save(self, runs):
+        new = self.names - self.saved
+        if runs:
+            new |= {f"on {key}" for key in self.doing} - self.saved
+        if not new:
             return
         os.makedirs(self.root, mode=0o700, exist_ok=True)
         if not self.saved:
             self.drop_old()
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
-        for name in self.new - self.saved:
+        for name in new:
             with open(os.path.join(self.folder, name), "w", encoding="utf-8"):
                 pass
 
@@ -169,58 +200,70 @@ class Session:
 
 
 def judge(command, cwd, session, prefix, ps=False):
-    """(old keys, new key, override given) for the first move to a second ticket in `command`, or None. Notes the
-    checked-out branches it sees in `session`, and the tickets the command commits to or pushes."""
+    """(old keys, new keys, override given) for the moves to another ticket in `command`, up to the first without the
+    override, or None. `session` gets the checked-out branches this sees and the tickets the command commits to or
+    pushes, but not the ones it moves to: the command may still fail."""
     ticket = re.compile(rf"{re.escape(prefix) if prefix else PREFIX_VALID.pattern}/({BRANCH_KEY})")
-    branches = {}  # checkout -> its branch at this point of the command
+    tops, branches = {}, {}
 
     def key_of(branch):
-        m = ticket.fullmatch(branch or "")
+        m = ticket.fullmatch(branch)
         return m.group(1) if m else ""
 
     def checkout(folder):
-        top = git(folder, "rev-parse", "--show-toplevel") if folder else ""
-        if top and top not in branches:
-            branches[top] = git(folder, "symbolic-ref", "-q", "--short", "HEAD")
-            session.observe(top, key_of(branches[top]))
-        return top
+        """The top folder of the checkout that holds `folder`, with its branch in `branches`; "" when there is none."""
+        folder = os.path.normpath(folder)
+        if folder not in tops:
+            tops[folder], branch = head(folder) if os.path.isabs(folder) else ("", "")
+            if tops[folder] and tops[folder] not in branches:
+                branches[tops[folder]] = branch
+                session.observe(tops[folder], key_of(branch))
+        return tops[folder]
 
     checkout(cwd)
-    if not isinstance(command, str) or len(command) > MAX_COMMAND or "git" not in command:
+    if not isinstance(command, str) or len(command) > MAX_COMMAND or "git" not in command.lower():
         return None
     parser = load_parser()
-    asked, moved, outer = None, set(), []
-    for event in parser.parse(command, ps):
+    old, new, moved, outer = set(), [], set(), []
+    events = parser.parse(command, ps)
+    for event, following in zip(events, [*events[1:], ""]):
         if event == "(":
             outer.append(cwd)
         elif event == ")":
             cwd = outer.pop() if outer else cwd
         if not isinstance(event, list):
             continue
-        if parser.command_name(event[0].text) in parser.CD_COMMANDS:
-            cwd = parser.change_dir(event[1:], cwd)
+        name = parser.command_name(event[0].text)
+        if name in parser.CD_COMMANDS:
+            if following not in ("|", "&"):  # there the shell runs cd in a subshell
+                cwd = None if name in ("popd", "pop-location") else parser.change_dir(event[1:], cwd)
             continue
         call = git_call(parser, event)
         if not call or call[1] not in ("switch", "checkout", "branch", "commit", "push"):
             continue
         dirs, sub, args, override = call
         top = checkout(os.path.join(cwd or "", *map(os.path.expanduser, dirs)))
+        current = branches.get(top, "")
         if sub in ("commit", "push"):
-            if top and branches[top] not in moved:
-                session.work(key_of(branches[top]))
+            key = key_of(current)
+            if key and works_on(sub, args, current):
+                session.doing.add(key)
             continue
-        branch = target(sub, args, branches.get(top))
-        if not branch:
+        moves = target(sub, args, current)
+        if not moves:
             continue
-        key, old = key_of(branch), set(session.tickets()) | {key_of(b) for b in moved} - {""}
-        if key and old and key not in old:
-            asked = (sorted(old), key, override)
+        branch, maybe_file = moves
+        key, worked = key_of(branch), session.tickets() | moved
+        if key and worked and key not in worked:
+            old = old or worked
+            new.append(key)
             if not override:
-                return asked
-        moved.add(branch)  # not in `session`: the command may still fail
-        if top:
+                return sorted(old), new, False
+        if key:
+            moved.add(key)
+        if top and (key or not maybe_file or is_branch(top, branch)):
             branches[top] = branch
-    return asked
+    return (sorted(old), new, True) if new else None
 
 
 def handoff_note(home, cwd):
@@ -233,11 +276,8 @@ def handoff_note(home, cwd):
     return "the handoff note"
 
 
-def can_ask(data, home):
-    """True when this is the synced copy (the machine has the ask rule) and somebody can answer."""
-    here = os.path.dirname(os.path.realpath(__file__))
-    return (here == os.path.realpath(os.path.join(home, ".claude", "hooks"))
-            and data.get("permission_mode") != "bypassPermissions"
+def somebody_can_answer(data):
+    return (data.get("permission_mode") != "bypassPermissions"
             and os.environ.get("VIA_UNATTENDED", "").strip().lower() not in ("1", "true", "yes"))
 
 
@@ -251,18 +291,18 @@ def main():
         if data["hook_event_name"] == "SessionStart":
             session.clear()
             return 0
-        cwd = data["cwd"]
+        cwd, found, asks = data["cwd"], None, False
         try:
             found = judge(data["tool_input"].get("command"), cwd, session, branch_prefix(home),
                           data.get("tool_name") == "PowerShell")
+            asks = bool(found and found[2] and "--allow-override" in sys.argv[1:] and somebody_can_answer(data))
         finally:
             with contextlib.suppress(OSError):
-                session.save()
+                session.save(runs=not found)
         if not found:
             return 0
-        old, new, override = found
-        old = ", ".join(old)
-        if override and can_ask(data, home):
+        old, new = ", ".join(found[0]), ", ".join(found[1])
+        if asks:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                                                      "permissionDecisionReason": ASK.format(old=old, new=new)}}))
             return 0

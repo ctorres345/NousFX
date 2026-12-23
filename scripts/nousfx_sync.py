@@ -97,7 +97,7 @@ CLAUDE_HOOKS = (
     # Claude only: asks for /handoff when the context gets big (NFX-188)
     ClaudeHook("context_warn.py", ("PostToolUse", "UserPromptSubmit"), None, 5),
     # Claude only: stops a second ticket in one session, and forgets the first on /clear (NFX-187)
-    ClaudeHook("wave_switch.py", ("PreToolUse",), "Bash|PowerShell", 10),
+    ClaudeHook("wave_switch.py", ("PreToolUse",), "Bash|PowerShell", 10, " --allow-override"),
     ClaudeHook("wave_switch.py", ("SessionStart",), "clear", 10),
 )
 # The parser and git_refs.py are imported by the gate, not registered (git_refs.py: --mark needs it, NFX-108)

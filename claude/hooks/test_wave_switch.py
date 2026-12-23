@@ -4,6 +4,7 @@
 Each test runs the hook as a subprocess with a throwaway HOME and real git repos. `do` runs the hook and then, unless
 it blocked, the command itself, the way Claude Code does.
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -12,13 +13,28 @@ import sys
 import tempfile
 import unittest
 
+sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = ("wave_switch.py", "pr_create_parser.py")
 STATE = (".local", "state", "nousfx", "wave-switch")
 
 
 class Base(unittest.TestCase):
-    prefix = "cesar"
+    hook_args = ("--allow-override",)
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = os.path.join(tmp.name, "repo")
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}
+        for args in (["init", "-q", "-b", "main", cls.template], ["-C", cls.template, "config", "user.name", "t"],
+                     ["-C", cls.template, "config", "user.email", "t@example.com"]):
+            subprocess.run(["git", *args], check=True, env=env)
+        with open(os.path.join(cls.template, "f"), "w", encoding="utf-8") as f:
+            f.write("x\n")
+        for args in (["add", "f"], ["commit", "-qm", "first"]):
+            subprocess.run(["git", "-C", cls.template, *args], check=True, env=env)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -26,19 +42,14 @@ class Base(unittest.TestCase):
         self.tmp = os.path.realpath(tmp.name)
         self.home = os.path.join(self.tmp, "home")
         self.hook_dir = os.path.join(self.home, ".claude", "hooks")
-        self.install(self.hook_dir)
+        os.makedirs(self.hook_dir)
+        for name in FILES:
+            shutil.copy(os.path.join(HERE, name), self.hook_dir)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         self.env.update(HOME=self.home, USERPROFILE=self.home, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        for who in ("AUTHOR", "COMMITTER"):
-            self.env.update({f"GIT_{who}_NAME": "t", f"GIT_{who}_EMAIL": "t@example.com"})
-        if self.prefix:
-            self.put(os.path.join(self.home, ".config", "nousfx", "local.toml"), f'[branch]\nprefix = "{self.prefix}"\n')
+        self.local_toml = os.path.join(self.home, ".config", "nousfx", "local.toml")
+        self.put(self.local_toml, '[branch]\nprefix = "cesar"\n')
         self.repo = self.new_repo("repo")
-
-    def install(self, folder):
-        os.makedirs(folder)
-        for name in FILES:
-            shutil.copy(os.path.join(HERE, name), folder)
 
     def put(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -47,8 +58,7 @@ class Base(unittest.TestCase):
 
     def new_repo(self, name):
         repo = os.path.join(self.tmp, name)
-        os.makedirs(repo)
-        self.sh("git init -q -b main . && git commit -q --allow-empty -m first && echo x > f && git add f && git commit -qm f", repo)
+        shutil.copytree(self.template, repo)
         return repo
 
     def sh(self, command, cwd=None):
@@ -60,7 +70,7 @@ class Base(unittest.TestCase):
         """(exit code, stderr) of the hook for one Bash call."""
         payload = {"session_id": session, "cwd": cwd or self.repo, "hook_event_name": "PreToolUse", "tool_name": "Bash",
                    "tool_input": {"command": command}, **extra}
-        r = subprocess.run([sys.executable, "-I", "-B", os.path.join(self.hook_dir, "wave_switch.py")],
+        r = subprocess.run([sys.executable, "-I", "-B", os.path.join(self.hook_dir, "wave_switch.py"), *self.hook_args],
                            input=json.dumps(payload) if raw is None else raw, env=self.env, cwd=self.tmp,
                            capture_output=True, encoding="utf-8")
         self.asked = json.loads(r.stdout)["hookSpecificOutput"] if r.stdout else None
@@ -119,7 +129,9 @@ class Blocks(Base):
                         "git switch --orphan cesar/NFX-3", "git -c a.b=c switch cesar/NFX-2",
                         f"git -C '{self.repo}' switch cesar/NFX-2", "git fetch -q && git switch -c cesar/NFX-3 origin/main",
                         "command git switch cesar/NFX-2", "if true; then git switch cesar/NFX-2; fi",
-                        "git switch 'cesar/NFX-2' 2>&1 | tail -1", "git switch main && git switch cesar/NFX-2"):
+                        "git switch 'cesar/NFX-2' 2>&1 | tail -1", "git switch main && git switch cesar/NFX-2",
+                        "git switch -qc cesar/NFX-3 main", "git switch -ccesar/NFX-3", "git checkout -qb cesar/NFX-3 origin/main",
+                        "git checkout -qt origin/cesar/NFX-3", "git branch -qm cesar/NFX-3", "Git switch cesar/NFX-2"):
             with self.subTest(command=command):
                 self.blocks(command)
 
@@ -153,7 +165,7 @@ class Rename(Base):
         self.renamed("cesar")
 
     def test_without_a_prefix(self):
-        os.remove(os.path.join(self.home, ".config", "nousfx", "local.toml"))
+        os.remove(self.local_toml)
         self.renamed("claude")
 
     def test_renaming_the_ticket_branch_to_another_ticket_is_a_switch(self):
@@ -171,7 +183,7 @@ class Passes(Base):
         self.do("git switch -c cesar/NFX-1")
         for command in ("git switch main", "git switch cesar/NFX-1", "git checkout -b cesar/NFX-1-shots",
                         "git switch -c spike", "git checkout cesar/NFX-2 -- f", "git checkout cesar/NFX-2 f",
-                        "git switch --detach cesar/NFX-2", "git checkout origin/cesar/NFX-2", "git branch cesar/NFX-2",
+                        "git switch --detach cesar/NFX-2", "git switch -qd cesar/NFX-2", "git checkout origin/cesar/NFX-2", "git branch cesar/NFX-2",
                         "git switch -c ana/NFX-2", "git log cesar/NFX-2", "echo 'git switch cesar/NFX-2'",
                         "git commit -m 'then git switch cesar/NFX-2'", "cat <<'E'\ngit switch cesar/NFX-2\nE",
                         "git switch", "git branch -m", "git"):
@@ -217,7 +229,49 @@ class Inherited(Base):
             with self.subTest(command=command):
                 self.passes(command, session=f"c{i}")
                 self.blocks("git switch -c cesar/NFX-2", session=f"c{i}")
-        self.blocks("git commit -m x && git switch -c cesar/NFX-2", session="chain")
+
+    def test_a_restored_file_is_not_a_branch(self):
+        for i, restore in enumerate(("git checkout -- f", "git checkout f", "git checkout .", "rm f; git checkout f")):
+            with self.subTest(restore=restore):
+                self.do(f"{restore} && git commit --allow-empty -m x", session=f"r{i}")
+                self.assertIn("NFX-1", self.blocks("git switch -c cesar/NFX-2", session=f"r{i}"))
+        for i, move in enumerate(("git checkout main", "git checkout -b spike")):
+            with self.subTest(move=move):
+                self.sh("git switch -q cesar/NFX-1")
+                self.do(f"{move} && git commit --allow-empty -m x", session=f"b{i}")
+                self.passes("git switch -c cesar/NFX-2", session=f"b{i}")
+
+    def test_a_commit_after_a_move_in_the_same_command_counts(self):
+        for i, command in enumerate(("git switch cesar/NFX-1 && git commit --allow-empty -m x",
+                                     "git switch main && git switch cesar/NFX-1 && git commit --allow-empty -m x && git switch main")):
+            with self.subTest(command=command):
+                self.do(command, session=f"m{i}")
+                self.blocks("git switch -c cesar/NFX-2", session=f"m{i}")
+
+    def test_a_commit_in_a_blocked_command_never_ran(self):
+        self.blocks("git commit -m x && git switch -c cesar/NFX-2")
+        self.passes("git switch -c cesar/NFX-2")
+
+    def test_a_commit_in_a_declined_override_never_ran(self):
+        self.asks("git commit -m x && NOUSFX_SAME_SESSION=1 git switch -c cesar/NFX-2")
+        self.passes("git switch -c cesar/NFX-2")
+
+    def test_a_push_of_something_else_does_not_count(self):
+        for i, command in enumerate(("git push origin --delete cesar/NFX-1", "git push -d origin old", "git push origin :old",
+                                     "git push origin main", "git push --dry-run", "git commit --dry-run")):
+            with self.subTest(command=command):
+                self.passes(command, session=f"n{i}")
+                self.passes("git switch -c cesar/NFX-2", session=f"n{i}")
+        for i, command in enumerate(("git push", "git push origin cesar/NFX-1", "git push origin +HEAD:cesar/NFX-1",
+                                     'git push -u origin "$BRANCH"')):
+            with self.subTest(command=command):
+                self.passes(command, session=f"y{i}")
+                self.blocks("git switch -c cesar/NFX-2", session=f"y{i}")
+
+    def test_coming_back_to_it_makes_it_this_sessions_ticket(self):
+        self.do("git switch main")
+        self.do("git switch cesar/NFX-1")
+        self.blocks("git switch -c cesar/NFX-2")
 
     def test_looking_into_another_checkout_does_not_count(self):
         other = self.new_repo("other")
@@ -233,6 +287,19 @@ class Inherited(Base):
         self.sh("git switch -qc cesar/NFX-7", other)
         self.passes(f"(cd '{other}' && git commit -m x); git status")
         self.assertIn("NFX-7", self.blocks("git switch -c cesar/NFX-2"))
+
+    def test_a_cd_in_a_subshell_does_not_move_the_shell_and_popd_makes_the_folder_unknown(self):
+        other = self.new_repo("other")
+        for i, command in enumerate((f"cd '{other}' | cat; git commit -m x", f"cd '{other}' & git commit -m x")):
+            self.passes(command, session=f"p{i}")
+            self.assertIn("NFX-1", self.blocks("git switch -c cesar/NFX-2", session=f"p{i}"))
+        self.passes(f"pushd '{other}' && popd && git commit -m x", session="popd")
+        self.passes("git switch -c cesar/NFX-2", session="popd")
+
+    def test_a_tag_with_the_branch_name(self):
+        self.sh("git tag cesar/NFX-1")
+        self.passes("git commit -m x")
+        self.blocks("git switch -c cesar/NFX-2")
 
 
 class Session(Base):
@@ -263,6 +330,13 @@ class Session(Base):
         self.assertNotIn(old, os.listdir(folder))
         self.assertEqual(len(os.listdir(folder)), 1)
 
+    def test_no_state_file_name_ends_in_a_space(self):
+        """Windows drops a trailing space from a file name, so the name would not be found again."""
+        folder = os.path.join(self.home, *STATE)
+        names = [name for entry in os.listdir(folder) for name in os.listdir(os.path.join(folder, entry))]
+        self.assertTrue(names)
+        self.assertEqual([name for name in names if name != name.strip()], [])
+
 
 class Override(Base):
     SWITCH = "NOUSFX_SAME_SESSION=1 git switch -c cesar/NFX-2"
@@ -282,6 +356,16 @@ class Override(Base):
         self.passes("git switch cesar/NFX-2")
         self.blocks("git switch -c cesar/NFX-3")
 
+    def test_a_declined_override_is_asked_again(self):
+        self.asks(self.SWITCH + " && git commit --allow-empty -m x")
+        self.asks(self.SWITCH)
+        self.blocks("git switch -c cesar/NFX-2")
+
+    def test_two_overrides_in_one_command_name_both_new_tickets(self):
+        reason = self.asks(self.SWITCH + " && NOUSFX_SAME_SESSION=1 git switch -c cesar/NFX-3")
+        self.assertIn("already worked NFX-1.", reason)
+        self.assertIn("start NFX-2, NFX-3 too", reason)
+
     def test_it_covers_only_its_own_command(self):
         self.asks("git fetch; " + self.SWITCH)
         for command in ("NOUSFX_SAME_SESSION=1 git status; git switch -c cesar/NFX-2", "NOUSFX_SAME_SESSION=0 git switch -c cesar/NFX-2",
@@ -298,10 +382,21 @@ class Override(Base):
         self.env["VIA_UNATTENDED"] = "1"
         self.blocks(self.SWITCH)
 
-    def test_the_repo_copy_a_cloud_session_runs_has_no_override(self):
-        self.hook_dir = os.path.join(self.repo, ".claude", "hooks")
-        self.install(self.hook_dir)
+    def test_without_the_flag_as_in_cloud_there_is_no_override(self):
+        self.hook_args = ()
         self.blocks(self.SWITCH)
+
+
+class SameRulesAsTheGate(unittest.TestCase):
+    def test_a_ticket_branch_is_the_same_thing_in_both(self):
+        modules = []
+        for name in ("review-gate.py", "wave_switch.py"):
+            spec = importlib.util.spec_from_file_location(name.replace("-", "_")[:-3], os.path.join(HERE, name))
+            modules.append(importlib.util.module_from_spec(spec))
+            spec.loader.exec_module(modules[-1])
+        gate, hook = modules
+        self.assertEqual(gate.BRANCH_KEY, hook.BRANCH_KEY)
+        self.assertEqual(gate.PREFIX_VALID.pattern, hook.PREFIX_VALID.pattern)
 
 
 class FailsOpen(Base):
@@ -323,12 +418,12 @@ class FailsOpen(Base):
         self.passes("git switch -c cesar/NFX-1")
 
     def test_state_that_cannot_be_written(self):
-        self.put(os.path.join(self.home, *STATE[:-1], STATE[-1]), "a file where the folder should be")
+        self.put(os.path.join(self.home, *STATE), "a file where the folder should be")
         self.do("git switch -c cesar/NFX-1")
         self.passes("git switch -c cesar/NFX-2")
 
     def test_a_broken_local_toml_means_any_prefix(self):
-        self.put(os.path.join(self.home, ".config", "nousfx", "local.toml"), "[broken")
+        self.put(self.local_toml, "[broken")
         self.do("git switch -c claude/NFX-1")
         self.blocks("git switch -c other/NFX-2")
 

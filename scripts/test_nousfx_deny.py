@@ -264,7 +264,6 @@ class Sync(Base):
         self.assertEqual(self.sync("--check").returncode, 0)
 
     def test_sync_writes_the_ask_rule_for_the_SameSession_override(self):
-        """NFX-187: once, also after a second sync, and it matches the override the hook takes."""
         for _ in range(2):
             self.assertEqual(self.sync().returncode, 0)
         rules = [r for r in json.loads(read(self.settings))["permissions"]["ask"] if "SAME_SESSION" in r]
