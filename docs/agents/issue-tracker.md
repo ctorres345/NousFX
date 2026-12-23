@@ -25,7 +25,7 @@ These tools are often deferred: only the name is listed and the schema is not lo
 | Edit | `mcp__claude_ai_Atlassian_MCP__editJiraIssue`. It replaces `labels` whole, so pass the full list. |
 | Link | `mcp__claude_ai_Atlassian_MCP__executeWrite` with `name: "createJiraIssueLink"`, `linkType: "Blocks"`, `inwardIssue` = blocker, `outwardIssue` = blocked. Find the inputs with `mcp__claude_ai_Atlassian_MCP__discover`. |
 
-Move to Done: call `transitionJiraIssue` with `transitionName: "Done"` (worked for ANI-184 on 2026-11-15). That is the transition's own name, not the target status. If it is rejected, list the transitions with `executeRead`, `name: "listJiraIssueTransitions"`, and call again with `transitionId: "<id>"` of the one named Done (`31` on cjthdev.atlassian.net; To Do is `11`, In Progress `21`; ids differ per site). Never pass `transition: {id}` to the connector: it rejects it with "transition, targetStatus, sprint and board not supported yet". That shape belongs to the plugin server's `transitionJiraIssue`: use it only when the connector is not connected, with the id from that server's `getTransitionsForJiraIssue`.
+Move to Done: call `transitionJiraIssue` with `transition: {"name": "Done"}` (worked for NFX-187 and NFX-188 on 2026-12-22). That is the transition's own name, not the target status. If it is rejected, list the transitions with `executeRead`, `name: "listJiraIssueTransitions"`, and call again with `transition: {"id": "<id>"}` of the one named Done (`31` on cjthdev.atlassian.net; To Do is `11`, In Progress `21`; ids differ per site). If the loaded schema differs from this text, trust the schema. The plugin server's `transitionJiraIssue` takes only the id form: use it only when the connector is not connected, with the id from that server's `getTransitionsForJiraIssue`.
 
 Compact list (key, status, labels, summary, about 500 B per ticket instead of the full default):
 
@@ -36,7 +36,7 @@ searchJiraIssuesUsingJql(cloudId, jql: "project = NFX AND statusCategory != Done
 
 Neither search tool has a `responseFields` parameter; use `fields`.
 
-Checked against both servers on 2026-11-13; the transition arguments on 2026-11-15. Tool names go stale if a server is renamed: re-check them then.
+Checked against both servers on 2026-11-13; the transition arguments on 2026-12-23. Tool names go stale if a server is renamed: re-check them then.
 
 ## Rules
 
