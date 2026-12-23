@@ -12,7 +12,8 @@ LIST is a Markdown file taken from the ticket's acceptance criteria (a PR table'
 they are not read). Every line with `Proof:` is one proof:
     Proof: `command`        run at the repo top level; must exit 0 and leave the working tree unchanged
     Proof: guard: `command` the same, for a no-regression check that may pass without the change: `--base` never
-                            flags it (NFX-213; NFX-299 owns attest's guard count and the reviewer's exemption)
+                            flags it (NFX-213); it counts as passed/total, attest also counts it as `guard:<g>`
+                            and review-loop's reviewer does not judge whether it can fail (NFX-299)
     Proof: manual: <step>   listed by attest, never run and never counted
     Proof: manual: <step> Backup: <other proof>
                             the same, with a backup that counts when the step needs a quota-limited or paid service
@@ -48,7 +49,8 @@ fails because the clone lacks gitignored setup looks like an expected failure: t
 `run` stops at the first failing proof (exit 2, no stamp). When all pass, it writes a signed stamp in the git dir
 (claude-proof-pass) that binds the working-tree hash, the branch and a hash of the normalized proofs. `attest`
 never runs anything: it checks that stamp against the current tree and list, then prints
-    AC-Proof: <passed>/<total> manual:<m> <tree> <sha of the proofs>
+    AC-Proof: <passed>/<total> [guard:<g> ]manual:<m> <tree> <sha of the proofs>
+`guard:<g>` says how many of <total> are guards; a list with none prints the line without it (NFX-299).
 Exit 0 prints the line; exit 2 prints a reason to stderr and nothing to stdout.
 
 Proofs are self-asserted. They come from a list the branch author controls and CI does not re-run them; see
@@ -544,9 +546,12 @@ def attest(args):
     commands, manual = split(proofs)
     if not (stamp.get("passed") == stamp.get("total") == len(commands) > 0) or stamp.get("manual") != len(manual):
         raise Refused("the proof stamp does not match the list; run `prove.py run` again")
-    print(f"AC-Proof: {len(commands)}/{len(commands)} manual:{len(manual)} {tree} {sha}")
-    for text in commands:
-        print(f"  proof: {text}")
+    guards = sum(kind == "guard" for kind, _ in proofs)
+    count = f"guard:{guards} " if guards else ""
+    print(f"AC-Proof: {len(commands)}/{len(commands)} {count}manual:{len(manual)} {tree} {sha}")
+    for kind, text in proofs:
+        if kind in RUNS:
+            print(f"  {'guard' if kind == 'guard' else 'proof'}: {text}")
     for text in manual:
         step, *backup = BACKUP.split(text, 1)
         print(f"  manual: {step} (not run)")
