@@ -342,6 +342,8 @@ The outside skills in `harness/skills.lock.json` and the `android` CLI go stale 
 
    It refuses a commit that is not in the upstream HEAD history (another branch, or a fork's commit), and prints `WARNING` when the pinned commit left that history (a force-push), because then the diff may hold more than the last change.
 
+   `path removed` in the report means upstream deleted the skill: delete its entry from `harness/skills.lock.json` by hand (no tool does it). The next sync unlinks the skill and keeps its cache folder.
+
 4. Read every flagged line before the PR. A new script, a `!` command, a wider `allowed-tools` or a new URL is a reason to stop and look at the file, not to skim.
 5. Check, then PR:
 
