@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Read a ticket's description from Jira, for `--jira KEY` in prove.py and failure_modes.py (NFX-284).
+
+Standard library only, a module and no command. macOS only: elsewhere it refuses, and the caller's file form is used.
+
+The credential is one keychain item, made by the user and never by a script (docs/RUNBOOK.md, Jira token for --jira):
+service `nousfx-jira`, account = the Atlassian email, password = an API token whose only scope is `read:jira-work`.
+
+`/usr/bin/security` reads it and `/usr/bin/curl` sends it, in a header curl reads from stdin, so the token is never in
+a process list, a URL or a file. Both get a bare environment: a repo's committed settings `env` block could otherwise
+set a proxy or a CA bundle. curl reads no ~/.curlrc, speaks https to one host and follows no redirect. No message
+holds the token, the email, a reply body or a program's stderr.
+
+Jira's REST API returns the description as ADF (a JSON tree). `markdown` writes it as the Atlassian connector does
+(`*` bullets, `\\[ \\]`), so both parsers read the same text from a key as from a saved file.
+"""
+import base64
+import json
+import re
+import subprocess
+import sys
+
+SERVICE = "nousfx-jira"
+CLOUD_ID = "3b0b1388-2d20-4fda-afae-c83d656697f9"  # the site jira-sync uses; an id, not a secret
+URL = "https://api.atlassian.com/ex/jira/%s/rest/api/3/issue/%s?fields=description"
+KEY = re.compile(r"[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,9}")
+SECURITY, CURL = "/usr/bin/security", "/usr/bin/curl"
+SECONDS = 20
+CURL_CAUSES = {6: "cannot reach Jira (no DNS answer; offline?)", 7: "cannot reach Jira (connection failed)",
+               28: "Jira timed out", 35: "cannot reach Jira (TLS failed)", 60: "Jira's certificate is not trusted"}
+REFUSED = "Jira refused the token (HTTP %s): it is wrong, expired, or lacks the read:jira-work scope"
+HTTP_CAUSES = {"401": REFUSED % 401, "403": REFUSED % 403}
+
+HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+NOTE = re.compile(r"\s*\(.*\)$")
+FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+BLOCK_START = re.compile(r"^(\s*)(#{1,6}(?=\s|$)|[-+*](?=\s|$)|>|```|~~~|\|)")
+NUMBER_START = re.compile(r"^(\s*\d{1,9})([.)])(?=\s|$)")
+WRAP = {"strong": "**", "em": "*", "strike": "~~"}
+
+
+class JiraError(Exception):
+    """Why the ticket could not be read. The callers turn it into their exit 2."""
+
+
+def refuse(cause):
+    return JiraError(f"{cause}. Or save the ticket text to a file and pass that file instead of --jira.")
+
+
+def run(argv, stdin=""):
+    """The one place a program starts, so a test can replace it."""
+    return subprocess.run(argv, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=SECONDS + 10,
+                          env={"PATH": "/usr/bin:/bin", "LC_ALL": "en_US.UTF-8"})
+
+
+def start(argv, stdin=""):
+    try:
+        return run(argv, stdin)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:  # the exception's text can hold argv or output
+        raise refuse(f"cannot run {argv[0]} ({type(e).__name__})") from None
+
+
+def basic_auth():
+    """The Basic credential from the keychain item: its account is the email, its password the token."""
+    found = []
+    for more in ([], ["-w"]):
+        r = start([SECURITY, "find-generic-password", "-s", SERVICE, *more])
+        if r.returncode == 44:
+            raise refuse(f"no Jira token in the keychain (item `{SERVICE}`); the user adds it, see docs/RUNBOOK.md")
+        if r.returncode != 0:
+            raise refuse(f"the keychain did not give the Jira token (security exit {r.returncode})")
+        found.append(r.stdout)
+    account = re.search(r'^\s*"acct"<blob>="([^"\\]+)"\s*$', found[0], re.M)
+    token = found[1].strip()
+    if not account or not token:
+        raise refuse(f"the keychain item `{SERVICE}` has no account (the Atlassian email) or no password")
+    return base64.b64encode(f"{account.group(1)}:{token}".encode("utf-8")).decode("ascii")
+
+
+def fetch(key):
+    """The description of `key` as an ADF document."""
+    config = f'header = "Authorization: Basic {basic_auth()}"\nheader = "Accept: application/json"\n'
+    r = start([CURL, "-q", "--silent", "--proto", "=https", "--noproxy", "*", "--max-time", str(SECONDS),
+               "--config", "-", "--write-out", "\n%{http_code}", URL % (CLOUD_ID, key)], config)
+    if r.returncode != 0:
+        raise refuse(CURL_CAUSES.get(r.returncode, f"cannot reach Jira (curl exit {r.returncode})"))
+    body, _, status = r.stdout.rpartition("\n")
+    if status == "404":
+        raise refuse(f"Jira has no {key}, or the token's account cannot see it")
+    if status != "200":
+        raise refuse(HTTP_CAUSES.get(status, f"Jira answered HTTP {status}"))
+    try:
+        adf = json.loads(body)["fields"]["description"]
+    except (ValueError, KeyError, TypeError):
+        raise refuse("Jira's reply is not a ticket") from None
+    if adf is not None and not (isinstance(adf, dict) and adf.get("type") == "doc"):
+        raise refuse("Jira's reply is not a ticket")
+    return adf
+
+
+def description(key):
+    """The ticket's description as the connector's markdown, or JiraError. Never an empty text."""
+    if not KEY.fullmatch(key):
+        raise refuse(f"{key!r} is not a Jira key such as NFX-14")
+    if sys.platform != "darwin":
+        raise refuse("--jira reads its token from the macOS keychain, so it works on macOS only")
+    adf = fetch(key)
+    try:
+        text = markdown(adf or {})
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        raise refuse(f"{key}'s description has a shape this script cannot read") from None
+    if not text.strip():
+        raise refuse(f"{key} has no description")
+    return text
+
+
+def acceptance_criteria(text):
+    """The "Acceptance criteria" section, heading included (it is line 1), up to the next heading of the same or a
+    higher level. Headings in code fences do not count (failure_modes.py reads its section the same way)."""
+    lines, level, sections, opener = [], 0, 0, None
+    for line in text.splitlines():
+        fence = FENCE.match(line)
+        heading = None if opener or fence else HEADING.match(line)
+        if opener is None:
+            opener = fence.group(1) if fence else None
+        elif fence and fence.group(1).startswith(opener) and not fence.group(2).strip():
+            opener = None
+        if heading:
+            depth = len(heading.group(1))
+            if level and depth <= level:
+                level = 0
+            if not level and NOTE.sub("", heading.group(2)).rstrip(":").strip().lower() == "acceptance criteria":
+                level, sections = depth, sections + 1
+        if level:
+            lines.append(line)
+    if sections != 1 or not any(ln.strip() for ln in lines[1:]):
+        raise refuse('the ticket needs one "Acceptance criteria" heading with text under it '
+                     f"(found {sections} heading(s))")
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+# --- ADF to markdown ---
+
+def markdown(adf):
+    text = blocks(adf.get("content") or [])
+    return text + "\n" if text else ""
+
+
+def blocks(nodes, gap="\n\n"):
+    return gap.join(t for t in map(block, nodes) if t)
+
+
+def indent(text, first, rest):
+    lines = text.split("\n")
+    return "\n".join([first + lines[0]] + [rest + ln if ln else ln for ln in lines[1:]])
+
+
+def block(node):
+    kind, content, attrs = node["type"], node.get("content") or [], node.get("attrs") or {}
+    if kind == "heading":
+        return "#" * attrs.get("level", 1) + " " + inline(content)
+    if kind == "paragraph":
+        return "\n".join(NUMBER_START.sub(r"\1\\\2", BLOCK_START.sub(r"\1\\\2", ln))
+                         for ln in inline(content).split("\n"))
+    if kind == "codeBlock":
+        code = "".join(n.get("text", "") for n in content)
+        fence = "`" * max([3] + [len(run_) + 1 for run_ in re.findall(r"`{3,}", code)])
+        return f"{fence}{attrs.get('language') or ''}\n{code}\n{fence}"
+    if kind in ("bulletList", "orderedList", "taskList", "decisionList"):
+        return "\n".join(item(n, kind, i) for i, n in enumerate(content, attrs.get("order") or 1))
+    if kind == "blockquote":
+        return "\n".join(("> " + ln).rstrip() for ln in blocks(content).split("\n"))
+    if kind == "rule":
+        return "---"
+    if kind == "table":
+        return table(content)
+    # panel, expand, layouts, and any block Atlassian adds later: keep the text, and name one that has none
+    if content:
+        return blocks(content) if any(n["type"] not in INLINE for n in content) else inline(content)
+    return f"[{kind}]"
+
+
+def item(node, parent, number):
+    content = node.get("content") or []
+    if node["type"] == parent:  # a taskList nests directly in a taskList
+        return indent(block(node), "  ", "  ")
+    marker = f"{number}. " if parent == "orderedList" else "* "
+    if node["type"] == "taskItem":
+        done = (node.get("attrs") or {}).get("state") == "DONE"
+        return indent(inline(content), marker + ("[x] " if done else "[ ] "), "  ")
+    text = blocks(content, "\n") if node["type"] == "listItem" else inline(content)
+    return indent(text, marker, " " * len(marker))
+
+
+def table(rows):
+    lines = []
+    for row in rows:
+        cells = [" ".join(blocks(c.get("content") or []).split()).replace("|", "\\|") for c in row.get("content") or []]
+        lines.append("| " + " | ".join(cells) + " |")
+        if len(lines) == 1:
+            lines.append("|" + " --- |" * len(cells))
+    return "\n".join(lines)
+
+
+INLINE = {"text": None, "hardBreak": None, "mention": "text", "emoji": "text", "status": "text", "date": "timestamp",
+          "inlineCard": "url"}
+
+
+def inline(nodes):
+    out, code = [], []
+    for node in [*nodes, None]:
+        marks = {m["type"]: m.get("attrs") or {} for m in (node or {}).get("marks") or []}
+        if "code" in marks:
+            code.append(node["text"])  # neighbours that differ only in another mark are one code span
+            continue
+        if code:
+            out.append(code_span(" ".join("".join(code).split("\n"))))
+            code = []
+        if node is None:
+            break
+        if node["type"] == "text":
+            out.append(styled(node["text"], marks))
+        elif node["type"] == "hardBreak":
+            out.append("  \n")
+        else:
+            attrs = node.get("attrs") or {}
+            out.append(str(attrs.get(INLINE.get(node["type"]) or "text") or f"[{node['type']}]"))
+    return "".join(out)
+
+
+def code_span(code):
+    ticks = "`" * (max([0] + [len(t) for t in re.findall(r"`+", code)]) + 1)
+    return f"{ticks} {code} {ticks}" if len(ticks) > 1 else f"`{code}`"
+
+
+def styled(text, marks):
+    text = text.replace("\n", " ").replace("[", "\\[").replace("]", "\\]")
+    core = text.strip()
+    if not core:
+        return text
+    before, after = text[:len(text) - len(text.lstrip())], text[len(text.rstrip()):]
+    for mark, sign in WRAP.items():
+        if mark in marks:
+            core = f"{sign}{core}{sign}"
+    if "link" in marks:
+        core = f"[{core}]({marks['link'].get('href', '')})"
+    return before + core + after

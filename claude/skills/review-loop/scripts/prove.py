@@ -8,6 +8,11 @@ Python only, standard library only; runs the same on macOS and Windows.
     python3 -B prove.py lint LIST
     python3 -B prove.py base-check LIST --base HASH [--timeout SECONDS]
 
+Each takes `--jira KEY` in place of LIST (NFX-284): it reads the "Acceptance criteria" section of that Jira ticket
+through jira_ticket.py, with line 1 the section's heading, so no hand copy is checked instead of the ticket. A
+fetch that fails exits 2 with its cause. `lint --jira` also lists the proofs it read: they come from Jira, so read
+them before `run` or `base-check` runs them.
+
 LIST is a Markdown file taken from the ticket's acceptance criteria (a PR table's cells have no `Proof:` prefix, so
 they are not read). Every line with `Proof:` is one proof:
     Proof: `command`        run at the repo top level; must exit 0 and leave the working tree unchanged
@@ -228,6 +233,27 @@ def read_text(path):
         raise Refused(f"cannot read the proof list {path}: {e}") from None
 
 
+def list_text(args):
+    """The proof list: the file, or with --jira the ticket's acceptance criteria. jira_ticket is loaded only then, so
+    the file form works in a project copy without it."""
+    if args.jira is None:
+        return read_text(args.list)
+    try:
+        import jira_ticket
+    except ImportError:
+        raise Refused("--jira needs jira_ticket.py next to this script; pass a file, or re-run the sync") from None
+    try:
+        ticket = jira_ticket.description(args.jira)
+        criteria = jira_ticket.acceptance_criteria(ticket)
+    except jira_ticket.JiraError as e:
+        raise Refused(str(e)) from None
+    outside = len(proof_lines(ticket)) - len(proof_lines(criteria))
+    if outside:
+        print(f"note: {outside} Proof: line(s) outside the ticket's \"Acceptance criteria\" section are not read",
+              file=sys.stderr)
+    return criteria
+
+
 def parse(text):
     """(proofs, problems): the one parser `run`, `attest` and `lint` share (NFX-208). A proof is ("command", text),
     ("guard", text) or ("manual", text), in file order; a problem is "line N: why" for a `Proof:` line that is none."""
@@ -260,10 +286,10 @@ def parse(text):
     return proofs, problems
 
 
-def read_list(path):
+def read_list(args):
     """(proofs, sha): the list is read once, and the hash comes from the proofs parsed from that read.
     Refused at the first problem, or when there is no command proof to run."""
-    proofs, problems = parse(read_text(path))
+    proofs, problems = parse(list_text(args))
     if problems:
         raise Refused(problems[0])
     if not any(kind in RUNS for kind, _ in proofs):
@@ -427,7 +453,7 @@ def base_check(args):
     cwd = os.getcwd()
     if args.timeout < 1:
         raise Refused("--timeout must be at least 1 second")
-    text = read_text(args.list)
+    text = list_text(args)
     proofs, problems = parse(text)
     if problems:
         raise Refused(problems[0])
@@ -495,7 +521,7 @@ def run(args):
         raise Refused(f"cannot prepare the proofs: {e}") from None
     if args.timeout < 1:
         raise Refused("--timeout must be at least 1 second")
-    proofs, sha = read_list(args.list)
+    proofs, sha = read_list(args)
     branch, tree = prepare(gate, cwd)
     base = None if args.base is None else base_commit(cwd, args.base)
     try:
@@ -537,7 +563,7 @@ def run(args):
 def attest(args):
     cwd = os.getcwd()
     gate = load_gate()
-    proofs, sha = read_list(args.list)
+    proofs, sha = read_list(args)
     branch, tree = prepare(gate, cwd)
     stamp = gate.valid_stamp(cwd, {"kind": KIND, "tree": tree, "branch": branch, "list_sha": sha},
                              gate.PROOF_STAMP_FILE)
@@ -563,35 +589,46 @@ def attest(args):
 def lint(args):
     """Every `Proof:` line `run` would refuse, before any code exists (NFX-208). Needs no repo and runs nothing.
     A list with no command proof passes: a ticket whose proofs are all manual is valid."""
-    proofs, problems = parse(read_text(args.list))
+    proofs, problems = parse(list_text(args))
     for problem in problems:
         print(problem)
     if problems:
         print(f"{len(problems)} Proof: line(s) prove.py cannot read; write each as `command`, guard: `command` or manual: <step>",
               file=sys.stderr)
         return 2
+    if args.jira is not None:
+        for kind, proof in proofs:
+            print(f"  {kind}: {proof}")
     print(f"{len(proofs)} Proof: line(s) OK")
     return 0
 
 
-def build_parser():
+def build_parser(jira=False):
+    """`jira`: --jira is on the command line, so there is no LIST. An optional LIST would not do: argparse before
+    3.13 then rejects `run --base HASH LIST`."""
+    def source(p):
+        if not jira:
+            p.add_argument("list")
+        p.add_argument("--jira", metavar="KEY", help="read the ticket's acceptance criteria from Jira, in place of "
+                       "the list file (NFX-284)")
+
     parser = argparse.ArgumentParser(prog="prove.py", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("run", help="run the proofs and write the stamp")
-    p.add_argument("list")
+    source(p)
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per proof (default 600)")
     p.add_argument("--base", help="also run each command proof in a clone at this commit and flag the ones that "
                    "pass there (NFX-213)")
     p.set_defaults(fn=run)
     p = sub.add_parser("attest", help="print the AC-Proof line for a valid stamp")
-    p.add_argument("list")
+    source(p)
     p.set_defaults(fn=attest)
     p = sub.add_parser("lint", help="list the Proof: lines run would refuse; runs nothing")
-    p.add_argument("list")
+    source(p)
     p.set_defaults(fn=lint)
     p = sub.add_parser("base-check", help="run each command proof in a clone at --base; refuse the ones that pass "
                        "there without guard: (NFX-327)")
-    p.add_argument("list")
+    source(p)
     p.add_argument("--base", required=True, help="the commit to check against, e.g. the default branch HEAD")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per proof (default 600)")
     p.set_defaults(fn=base_check)
@@ -602,8 +639,8 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):  # ticket text echoed to a cp1252 pipe on Windows must not crash lint
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(errors="backslashreplace")
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args = build_parser(any(a.split("=")[0] == "--jira" for a in argv)).parse_args(argv)
     try:
         return args.fn(args)
     except Refused as e:
