@@ -81,7 +81,7 @@ class Base(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = module.main(list(argv))
-            except SystemExit as e:  # argparse
+            except SystemExit as e:
                 code = e.code
         return code, out.getvalue(), err.getvalue()
 
@@ -154,7 +154,7 @@ class FetchFailure(Base):
                 code, out, err = self.cli(module, cmd, "--jira", key, stub=stub, platform=platform)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn(cause, err)
-                self.assertIn("file", err)  # every refusal names the fallback
+                self.assertIn("pass that file instead", err)
                 for secret in (TOKEN, BASIC, EMAIL):
                     self.assertNotIn(secret, err)
 
@@ -219,7 +219,7 @@ class Request(Base):
         stub = Stub((0, reply(PAP_77)))
         self.cli(failure_modes, "list", "--jira", "PAP-77", stub=stub)
         (argv, stdin), = [c for c in stub.calls if c[0][0] == "/usr/bin/curl"]
-        self.assertEqual(argv[1], "-q")  # first, or curl reads ~/.curlrc
+        self.assertEqual(argv[1], "-q", "curl reads ~/.curlrc unless -q comes first")
         self.assertTrue(argv[-1].startswith("https://api.atlassian.com/ex/jira/"))
         self.assertTrue(argv[-1].endswith("/rest/api/3/issue/PAP-77?fields=description"))
         self.assertIn(BASIC, stdin)
@@ -228,8 +228,7 @@ class Request(Base):
         self.assertNotIn("-L", argv)
         self.assertNotIn("--location", argv)
 
-    def test_the_repos_environment_reaches_neither_program(self):
-        """A committed settings `env` block can set a proxy or a CA bundle."""
+    def test_a_proxy_or_ca_bundle_set_by_the_repo_reaches_neither_program(self):
         with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://evil", "CURL_CA_BUNDLE": "/x"}), \
                 mock.patch.object(jira_ticket.subprocess, "run") as started:
             jira_ticket.run(["/usr/bin/curl"], "x")

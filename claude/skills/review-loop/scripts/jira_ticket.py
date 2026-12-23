@@ -20,20 +20,17 @@ import re
 import subprocess
 import sys
 
+from failure_modes import FENCE, HEADING, NOTE
+
 SERVICE = "nousfx-jira"
-CLOUD_ID = "3b0b1388-2d20-4fda-afae-c83d656697f9"  # the site jira-sync uses; an id, not a secret
+CLOUD_ID = "3b0b1388-2d20-4fda-afae-c83d656697f9"
 URL = "https://api.atlassian.com/ex/jira/%s/rest/api/3/issue/%s?fields=description"
 KEY = re.compile(r"[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,9}")
 SECURITY, CURL = "/usr/bin/security", "/usr/bin/curl"
 SECONDS = 20
 CURL_CAUSES = {6: "cannot reach Jira (no DNS answer; offline?)", 7: "cannot reach Jira (connection failed)",
                28: "Jira timed out", 35: "cannot reach Jira (TLS failed)", 60: "Jira's certificate is not trusted"}
-REFUSED = "Jira refused the token (HTTP %s): it is wrong, expired, or lacks the read:jira-work scope"
-HTTP_CAUSES = {"401": REFUSED % 401, "403": REFUSED % 403}
 
-HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
-NOTE = re.compile(r"\s*\(.*\)$")
-FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 BLOCK_START = re.compile(r"^(\s*)(#{1,6}(?=\s|$)|[-+*](?=\s|$)|>|```|~~~|\|)")
 NUMBER_START = re.compile(r"^(\s*\d{1,9})([.)])(?=\s|$)")
 WRAP = {"strong": "**", "em": "*", "strike": "~~"}
@@ -54,24 +51,26 @@ def run(argv, stdin=""):
 
 
 def start(argv, stdin=""):
+    """`run`, or a refusal that names only the program: the exception's own text can hold its input or output."""
     try:
         return run(argv, stdin)
-    except (OSError, ValueError, subprocess.SubprocessError) as e:  # the exception's text can hold argv or output
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
         raise refuse(f"cannot run {argv[0]} ({type(e).__name__})") from None
+
+
+def keychain(*flags):
+    r = start([SECURITY, "find-generic-password", "-s", SERVICE, *flags])
+    if r.returncode == 44:
+        raise refuse(f"no Jira token in the keychain (item `{SERVICE}`); the user adds it, see docs/RUNBOOK.md")
+    if r.returncode != 0:
+        raise refuse(f"the keychain did not give the Jira token (security exit {r.returncode})")
+    return r.stdout
 
 
 def basic_auth():
     """The Basic credential from the keychain item: its account is the email, its password the token."""
-    found = []
-    for more in ([], ["-w"]):
-        r = start([SECURITY, "find-generic-password", "-s", SERVICE, *more])
-        if r.returncode == 44:
-            raise refuse(f"no Jira token in the keychain (item `{SERVICE}`); the user adds it, see docs/RUNBOOK.md")
-        if r.returncode != 0:
-            raise refuse(f"the keychain did not give the Jira token (security exit {r.returncode})")
-        found.append(r.stdout)
-    account = re.search(r'^\s*"acct"<blob>="([^"\\]+)"\s*$', found[0], re.M)
-    token = found[1].strip()
+    account = re.search(r'^\s*"acct"<blob>="([^"\\]+)"\s*$', keychain(), re.M)
+    token = keychain("-w").strip()
     if not account or not token:
         raise refuse(f"the keychain item `{SERVICE}` has no account (the Atlassian email) or no password")
     return base64.b64encode(f"{account.group(1)}:{token}".encode("utf-8")).decode("ascii")
@@ -87,8 +86,10 @@ def fetch(key):
     body, _, status = r.stdout.rpartition("\n")
     if status == "404":
         raise refuse(f"Jira has no {key}, or the token's account cannot see it")
+    if status in ("401", "403"):
+        raise refuse(f"Jira refused the token (HTTP {status}): it is wrong, expired, or lacks the read:jira-work scope")
     if status != "200":
-        raise refuse(HTTP_CAUSES.get(status, f"Jira answered HTTP {status}"))
+        raise refuse(f"Jira answered HTTP {status}")
     try:
         adf = json.loads(body)["fields"]["description"]
     except (ValueError, KeyError, TypeError):
@@ -139,9 +140,8 @@ def acceptance_criteria(text):
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-# --- ADF to markdown ---
-
 def markdown(adf):
+    """An ADF document as the connector's markdown."""
     text = blocks(adf.get("content") or [])
     return text + "\n" if text else ""
 
@@ -156,6 +156,7 @@ def indent(text, first, rest):
 
 
 def block(node):
+    """One ADF block. A type with no rule here (panel, expand, a later one) keeps its text, or its name if it has none."""
     kind, content, attrs = node["type"], node.get("content") or [], node.get("attrs") or {}
     if kind == "heading":
         return "#" * attrs.get("level", 1) + " " + inline(content)
@@ -174,15 +175,15 @@ def block(node):
         return "---"
     if kind == "table":
         return table(content)
-    # panel, expand, layouts, and any block Atlassian adds later: keep the text, and name one that has none
     if content:
         return blocks(content) if any(n["type"] not in INLINE for n in content) else inline(content)
     return f"[{kind}]"
 
 
 def item(node, parent, number):
+    """One list item. ADF nests a taskList directly in a taskList, so an item can be a list itself."""
     content = node.get("content") or []
-    if node["type"] == parent:  # a taskList nests directly in a taskList
+    if node["type"] == parent:
         return indent(block(node), "  ", "  ")
     marker = f"{number}. " if parent == "orderedList" else "* "
     if node["type"] == "taskItem":
@@ -207,11 +208,12 @@ INLINE = {"text": None, "hardBreak": None, "mention": "text", "emoji": "text", "
 
 
 def inline(nodes):
+    """Inline nodes as text. Neighbours that both carry the code mark are one code span, whatever else they carry."""
     out, code = [], []
     for node in [*nodes, None]:
         marks = {m["type"]: m.get("attrs") or {} for m in (node or {}).get("marks") or []}
         if "code" in marks:
-            code.append(node["text"])  # neighbours that differ only in another mark are one code span
+            code.append(node["text"])
             continue
         if code:
             out.append(code_span(" ".join("".join(code).split("\n"))))
