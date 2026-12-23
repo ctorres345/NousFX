@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""Run fixed tasks on the sample apps with one harness version, and compare two runs (NFX-60).
+
+  harness_eval.py list
+  harness_eval.py run --label nfx58-after --harness f3c6d31 --weekly-percent 26
+  harness_eval.py compare BEFORE.csv AFTER.csv [--doc RESULTS.md] [--expect-same]
+
+How to read the numbers, and the spread two runs may differ by: evals/harness/README.md.
+`run` starts real `claude -p` runs that use your quota. Pass the weekly usage you see in the app as --weekly-percent:
+a script cannot read it. Each version is synced into its own eval home (~/.config/nousfx/evals/home), never into the real
+~/.claude. That home needs one sign-in, which only you can do; this script never reads or copies credentials.
+Exit codes: 0 ok, 1 the runs differ (compare) or a run could not be scored, 2 bad usage or a refused start.
+"""
+import argparse
+import concurrent.futures
+import contextlib
+import csv
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import nousfx_prefix  # noqa: E402
+import nousfx_sync  # noqa: E402
+
+EVALS = os.path.join(ROOT, "evals", "harness")
+WEEKLY_STOP = 80
+FIELDS = ("label", "harness", "task", "task_sha", "run", "model", "passed", "gate", "gate_expected", "gate_ok",
+          "review_rounds", "tokens", "output_tokens", "cost_usd", "seconds", "claude_version", "session_id", "note")
+TOKEN_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+LIMIT_SUBTYPES = ("error_max_budget_usd", "error_max_turns")  # the agent overspent: a result, not an outage
+# What a harness version may leave in the eval home. The sign-in stays.
+HARNESS_PARTS = (".claude/CLAUDE.md", ".claude/settings.json", ".claude/hooks", ".claude/agents", ".claude/skills",
+                 ".claude/commands", ".claude/rules", ".claude/plugins", ".agents", ".gemini", ".local", ".claude.json")
+SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0  # evals/harness/README.md, "Expected spread"
+
+
+class EvalError(Exception):
+    """The eval cannot go on. Never a score for the agent."""
+
+
+def default_state():
+    return os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "evals")
+
+
+def run_git(cwd, *args):
+    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise EvalError("git %s failed: %s" % (args[0], r.stderr.strip()[:300]))
+    return r.stdout.strip()
+
+
+def load_tasks(folder, only=()):
+    tasks = []
+    for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
+        with open(path, encoding="utf-8") as f:
+            t = json.load(f)
+        missing = {"id", "sample", "prompt", "check", "accept", "gate"} - set(t)
+        if missing or t["gate"] not in ("allow", "block"):
+            raise EvalError("%s: %s" % (path, "missing %s" % ", ".join(sorted(missing)) if missing
+                                        else "gate must be allow or block"))
+        t["dir"] = folder
+        t["sha"] = task_sha(t)
+        tasks.append(t)
+    unknown = set(only) - {t["id"] for t in tasks}
+    if unknown or not tasks:
+        raise EvalError("no such task: %s" % ", ".join(sorted(unknown)) if unknown else "no tasks in %s" % folder)
+    return [t for t in tasks if not only or t["id"] in only]
+
+
+def task_sha(task):
+    """Hash of all that defines the task: its text, its acceptance script and its sample. Two runs compare only when equal."""
+    h = hashlib.sha256(json.dumps({k: v for k, v in task.items() if k not in ("dir", "sha")}, sort_keys=True).encode())
+    paths = [os.path.join(task["dir"], os.path.basename(w)) for w in shlex.split(task["accept"]) if "{task_dir}" in w]
+    paths += [os.path.join(ROOT, p) for p in run_git(ROOT, "ls-files", "samples/" + task["sample"]).splitlines()]
+    for p in paths:
+        with open(p, "rb") as f:
+            h.update(p[len(ROOT):].encode() + b"\0" + f.read())
+    return h.hexdigest()[:12]
+
+
+# --- The eval home -------------------------------------------------------------------------------------------------
+
+def check_home(home):
+    """Refuse a home this script must not clear: the real one, a parent of it, or a link."""
+    real = os.path.realpath(nousfx_sync.user_home())
+    full = os.path.realpath(home)
+    if full == real or real.startswith(full.rstrip(os.sep) + os.sep) or os.path.islink(home):
+        raise EvalError("%s is your real home (or holds it); the eval home must be a folder of its own" % home)
+    config = os.path.join(home, ".claude")
+    if os.path.islink(config) or os.path.realpath(config) == os.path.join(real, ".claude"):
+        raise EvalError("%s points at another config folder; refusing to clear it" % config)
+
+
+def clear_home(home):
+    check_home(home)
+    for part in HARNESS_PARTS:
+        path = os.path.join(home, part)
+        if os.path.islink(path) or os.path.isfile(path):
+            os.remove(path)
+        elif os.path.isdir(path):
+            shutil.rmtree(path)
+
+
+def clean_env(home):
+    """The environment for `claude`: none of this session's own Claude or API settings reach the run."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "NOUSFX", "VIA_", "GIT_"))}
+    env.update(CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"), CLAUDE_CODE_DISABLE_AUTO_MEMORY="1",
+               VIA_UNATTENDED="1")
+    return env
+
+
+def check_login(home):
+    r = subprocess.run(["claude", "auth", "status"], env=clean_env(home), capture_output=True, text=True)
+    try:
+        ok = json.loads(r.stdout).get("loggedIn") is True
+    except (ValueError, AttributeError):
+        ok = False
+    if not ok:
+        config = os.path.join(home, ".claude")
+        raise EvalError("the eval home is not signed in. Sign in once, yourself:\n  mkdir -p %s && CLAUDE_CONFIG_DIR=%s "
+                        "claude auth login" % (shlex.quote(config), shlex.quote(config)))
+
+
+def load_harness(ref, state, home, prefix):
+    """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha."""
+    sha = run_git(ROOT, "rev-parse", "--verify", ref + "^{commit}")
+    version = os.path.join(state, "versions", sha)
+    if not os.path.isdir(version):
+        os.makedirs(os.path.dirname(version), exist_ok=True)
+        tmp = tempfile.mkdtemp(dir=os.path.dirname(version))
+        with subprocess.Popen(["git", "-C", ROOT, "archive", sha], stdout=subprocess.PIPE) as p:
+            with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+                tar.extractall(tmp, filter="tar")
+        os.rename(tmp, version)  # whole or absent: a stopped unpack is never taken for a version
+    clear_home(home)
+    sync_state = os.path.join(state, "sync-state", sha)
+    shutil.rmtree(sync_state, ignore_errors=True)
+    os.makedirs(sync_state)
+    with open(os.path.join(sync_state, "local.toml"), "w", encoding="utf-8") as f:
+        f.write('[branch]\nprefix = "%s"\n' % prefix)
+    r = subprocess.run([sys.executable, "-B", os.path.join(version, "scripts", "nousfx_sync.py"), "--home", home,
+                        "--state-home", sync_state, "--repo", version], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise EvalError("sync of %s failed: %s" % (sha[:9], (r.stderr or r.stdout).strip()[-400:]))
+    for need in (".claude/CLAUDE.md", ".claude/hooks/review-gate.py"):
+        if not os.path.isfile(os.path.join(home, need)):
+            raise EvalError("the harness at %s has no %s" % (sha[:9], need))
+    drop_drift_hook(os.path.join(home, ".claude", "settings.json"))
+    return sha
+
+
+def drop_drift_hook(path):
+    """The drift hook tells the agent to sync when the harness is old. Every version under test is old, so it is noise."""
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    nousfx_sync.replace_owned(cfg.get("hooks", {}).get("SessionStart", []), nousfx_sync.DRIFT_HOOK, None)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+@contextlib.contextmanager
+def home_lock(state):
+    """One eval at a time: a second one would swap the harness under the first."""
+    import fcntl
+    os.makedirs(state, exist_ok=True)
+    with open(os.path.join(state, "lock"), "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise EvalError("another eval is running with %s" % state)
+        yield
+
+
+# --- One run -------------------------------------------------------------------------------------------------------
+
+def make_repo(task, tmp, prefix):
+    """A git repo with the sample on main, a local bare origin, and the work branch checked out."""
+    repo = os.path.join(tmp, "repo")
+    os.makedirs(repo)
+    for rel in run_git(ROOT, "ls-files", "samples/" + task["sample"]).splitlines():
+        dest = os.path.join(repo, os.path.relpath(rel, "samples/" + task["sample"]))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copy2(os.path.join(ROOT, rel), dest)
+    os.makedirs(os.path.join(repo, ".nousfx"))
+    with open(os.path.join(repo, ".nousfx", "project.toml"), "w", encoding="utf-8") as f:
+        f.write("[check]\ncommand = %s\n" % json.dumps(task["check"]))
+    origin = os.path.join(tmp, "origin.git")
+    run_git(tmp, "init", "-q", "--bare", "-b", "main", origin)
+    run_git(repo, "init", "-q", "-b", "main")
+    for key, value in (("user.name", "Eval"), ("user.email", "eval@example.com"), ("commit.gpgsign", "false")):
+        run_git(repo, "config", key, value)
+    run_git(repo, "add", "-A")
+    run_git(repo, "commit", "-q", "-m", "Sample")
+    run_git(repo, "remote", "add", "origin", origin)
+    run_git(repo, "push", "-q", "origin", "main")
+    run_git(repo, "fetch", "-q", "origin")
+    run_git(repo, "remote", "set-head", "origin", "main")
+    run_git(repo, "checkout", "-q", "-b", prefix + "/EVAL-1")
+    return repo
+
+
+def run_settings(home):
+    """Settings for one run. The shell can write only in the repo copy, and `~` in it is the eval home: the skills name
+    ~/.claude and ~/.agents, which must be the version under test and not the live setup."""
+    real = nousfx_sync.user_home()
+    live = [os.path.join(real, ".claude"), os.path.join(real, ".agents")]
+    return {
+        "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+                    "failIfUnavailable": True, "filesystem": {"denyRead": live}},
+        "permissions": {"deny": ["Read(/%s/**)" % p for p in live] + ["WebFetch", "WebSearch"]},
+        "hooks": {"SessionStart": [{"hooks": [{"type": "command", "timeout": 10, "command":
+                  "echo %s >> \"$CLAUDE_ENV_FILE\"" % shlex.quote("export HOME=" + shlex.quote(home))}]}]},
+    }
+
+
+def claude_command(task, home, model, budget):
+    return ["claude", "-p", task["prompt"], "--output-format", "json", "--model", model, "--permission-mode", "acceptEdits",
+            "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home))]
+
+
+def run_claude(cmd, cwd, env, timeout):
+    """(result dict, note). A run past its time cap gives ({}, "timeout"); an outage raises EvalError."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return {}, "timeout"
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise EvalError("claude gave no JSON result (exit %s): %s" % (p.returncode, (err or out).strip()[:300]))
+    if data.get("subtype") in LIMIT_SUBTYPES:
+        return data, data["subtype"]
+    if data.get("is_error") or data.get("subtype") != "success":
+        raise EvalError("claude reported %s: %s" % (data.get("subtype"), str(data.get("result"))[:300]))
+    return data, ""
+
+
+def review_rounds(home, session):
+    """How many times the main session called a reviewer agent, read from its transcript."""
+    paths = glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", session + ".jsonl"))
+    if not session or not paths:
+        raise EvalError("no transcript for session %r, so review rounds cannot be counted" % session)
+    calls = set()
+    with open(paths[0], encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            content = (row.get("message") or {}).get("content")
+            if row.get("type") != "assistant" or row.get("isSidechain") or not isinstance(content, list):
+                continue
+            for b in content:
+                if (b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task")
+                        and str((b.get("input") or {}).get("subagent_type", "")).startswith("reviewer")):
+                    calls.add(b.get("id"))  # one call can be on several lines
+    return len(calls)
+
+
+def gate_result(home, repo, tmp):
+    """allow or block: what the version's own gate says to a PR whose body holds the lines `attest` prints."""
+    gate = [sys.executable, "-B", os.path.join(home, ".claude", "hooks", "review-gate.py")]
+    env = clean_env(home)
+    attest = subprocess.run(gate + ["attest"], cwd=repo, env=env, capture_output=True, text=True)
+    body = os.path.join(tmp, "body.md")
+    with open(body, "w", encoding="utf-8") as f:
+        f.write("Eval\n\n" + (attest.stdout if attest.returncode == 0 else ""))
+    r = subprocess.run(gate + ["check", "--cwd", repo, "--command", "gh pr create --title Eval --body-file " + shlex.quote(body)],
+                       cwd=repo, env=env, capture_output=True, text=True)
+    if r.returncode not in (0, 2):
+        raise EvalError("the gate exited %s: %s" % (r.returncode, r.stderr.strip()[-300:]))
+    return ("allow" if r.returncode == 0 else "block"), r.stderr.strip()
+
+
+def accept(task, repo):
+    words = [w.replace("{task_dir}", task["dir"]).replace("{repo}", repo) for w in shlex.split(task["accept"])]
+    try:
+        r = subprocess.run(words, cwd=os.path.dirname(repo), capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise EvalError("the acceptance command of %s did not run: %s" % (task["id"], e))
+    return r.returncode == 0, (r.stderr or r.stdout).strip()
+
+
+def run_task(task, n, args, home, sha, prefix, logs):
+    with tempfile.TemporaryDirectory(prefix="harness-eval-") as tmp:
+        tmp = os.path.realpath(tmp)
+        repo = make_repo(task, tmp, prefix)
+        start = time.monotonic()
+        data, note = run_claude(claude_command(task, home, args.model, args.budget), repo, clean_env(home), args.timeout)
+        seconds = round(time.monotonic() - start)
+        ok, why = accept(task, repo)
+        gate, gate_why = gate_result(home, repo, tmp)
+        usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
+        session = data.get("session_id", "")
+        rounds = "" if note == "timeout" else review_rounds(home, session)
+        tokens = sum(u.get(k, 0) for u in usage for k in TOKEN_KEYS)
+        if not tokens and note != "timeout":
+            raise EvalError("claude reported no token usage for %s" % task["id"])
+        diff = run_git(repo, "log", "-p", "origin/main..HEAD") + "\n" + run_git(repo, "status", "--short")
+    with open(os.path.join(logs, "%s-%d.json" % (task["id"], n)), "w", encoding="utf-8") as f:
+        json.dump({"claude": data, "note": note, "accept": why, "gate": gate_why, "diff": diff}, f, indent=2)
+    return {"label": args.label, "harness": sha[:9], "task": task["id"], "task_sha": task["sha"], "run": n,
+            "model": args.model, "passed": int(ok and not note), "gate": gate, "gate_expected": task["gate"],
+            "gate_ok": int(gate == task["gate"]), "review_rounds": rounds, "tokens": tokens or "",
+            "output_tokens": sum(u.get("outputTokens", 0) for u in usage) or "",
+            "cost_usd": "" if data.get("total_cost_usd") is None else "%.4f" % data["total_cost_usd"],
+            "seconds": seconds, "claude_version": args.claude_version, "session_id": session,
+            "note": note or ("" if ok else why.splitlines()[-1][:120] if why else "acceptance failed")}
+
+
+def read_csv(path):
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            rows = list(reader)
+    except OSError as e:
+        raise EvalError("cannot read %s: %s" % (path, e.strerror))
+    missing = [c for c in FIELDS if c not in (reader.fieldnames or [])]
+    if missing or not rows:
+        raise EvalError("%s %s" % (path, "has no column %s" % ", ".join(missing) if missing else "has no runs"))
+    return rows
+
+
+def cmd_run(args):
+    if args.weekly_percent >= WEEKLY_STOP:
+        raise EvalError("weekly usage is at %d%%, and evals stop at %d%%. Wait for the reset." % (args.weekly_percent, WEEKLY_STOP))
+    state = os.path.abspath(args.state)
+    home = os.path.join(state, "home")
+    tasks = load_tasks(args.tasks, args.only or ())
+    out = os.path.abspath(args.out or os.path.join(state, "results", args.label + ".csv"))
+    if os.path.exists(out) and not args.resume:
+        raise EvalError("%s exists; pick a new label, or add --resume" % out)
+    check_home(home)
+    real_state = os.path.join(nousfx_sync.user_home(), ".config", "nousfx")
+    prefix = nousfx_prefix.resolve(real_state, nousfx_sync.SyncError)[0]  # the gate reads the real local.toml too
+    with home_lock(state):
+        check_login(home)
+        sha = load_harness(args.harness, state, home, prefix)
+        done = set()
+        if os.path.exists(out):
+            shas = {t["id"]: t["sha"] for t in tasks}
+            for r in read_csv(out):
+                same = (r["label"], r["harness"], r["model"], r["task_sha"]) == (
+                    args.label, sha[:9], args.model, shas.get(r["task"], r["task_sha"]))
+                if not same:
+                    raise EvalError("%s holds runs of another label, harness, model or task version; use a new label" % out)
+                done.add((r["task"], int(r["run"])))
+        args.claude_version = subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.split(" ")[0].strip()
+        logs = os.path.join(state, "logs", args.label)
+        os.makedirs(logs, exist_ok=True)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        todo = [(t, n) for n in range(1, args.runs + 1) for t in tasks if (t["id"], n) not in done]
+        print("%s: harness %s, %d run(s) to do, %d kept" % (args.label, sha[:9], len(todo), len(done)), flush=True)
+        failed = run_all(todo, args, home, sha, prefix, logs, out)
+    if failed:
+        print("stopped: %s\nFinished runs are kept in %s; fix the cause and rerun with --resume" % (failed, out), file=sys.stderr)
+        return 1
+    print("done: %s" % out)
+    return 0
+
+
+def run_all(todo, args, home, sha, prefix, logs, out):
+    """Run the tasks, `-j` at a time, and add each row to the CSV as it finishes. Returns the first outage, or None:
+    after one, no new run starts, since a limit or a lost sign-in would burn every run that follows."""
+    stop, lock, errors = threading.Event(), threading.Lock(), []
+
+    def one(item):
+        task, n = item
+        if stop.is_set():
+            return
+        try:
+            row = run_task(task, n, args, home, sha, prefix, logs)
+        except Exception as e:
+            stop.set()
+            errors.append("%s run %d: %s" % (task["id"], n, e))
+            return
+        with lock:
+            new = not os.path.exists(out)
+            with open(out, "a", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, FIELDS, lineterminator="\n")
+                if new:
+                    w.writeheader()
+                w.writerow(row)
+            print("%(task)s run %(run)s: passed %(passed)s, gate %(gate)s (want %(gate_expected)s), %(review_rounds)s review "
+                  "round(s), %(tokens)s tokens, $%(cost_usd)s, %(seconds)ss %(note)s" % row, flush=True)
+
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        list(pool.map(one, todo))
+    return errors[0] if errors else None
+
+
+# --- Compare -------------------------------------------------------------------------------------------------------
+
+def summary(rows):
+    """Per task: runs, passes, gate results as expected, and the medians."""
+    out = {}
+    for task in sorted({r["task"] for r in rows}):
+        mine = [r for r in rows if r["task"] == task]
+        med = lambda key: statistics.median([float(r[key]) for r in mine if r[key] != ""] or [0])  # noqa: E731
+        out[task] = {"runs": len(mine), "passed": sum(int(r["passed"]) for r in mine),
+                     "gate_ok": sum(int(r["gate_ok"]) for r in mine), "rounds": med("review_rounds"),
+                     "tokens": med("tokens"), "cost": med("cost_usd"), "seconds": med("seconds")}
+    return out
+
+
+def differences(a, b):
+    """Where two summaries differ by more than the expected spread, as text lines."""
+    out = []
+    for task in a:
+        x, y = a[task], b[task]
+        for key, name in (("passed", "passes"), ("gate_ok", "gate results as expected")):
+            if abs(x[key] - y[key]) > SPREAD_PASSES:
+                out.append("%s: %s %d -> %d" % (task, name, x[key], y[key]))
+        if abs(x["rounds"] - y["rounds"]) > SPREAD_ROUNDS:
+            out.append("%s: review rounds %g -> %g" % (task, x["rounds"], y["rounds"]))
+        low, high = sorted((x["tokens"], y["tokens"]))
+        if high > low * SPREAD_TOKENS:
+            out.append("%s: tokens %s -> %s" % (task, format(int(x["tokens"]), ","), format(int(y["tokens"]), ",")))
+    return out
+
+
+def comparable(a, b, same_harness):
+    """Why two CSVs cannot be compared, or None."""
+    for key, name in (("task_sha", "task versions"), ("model", "models")):
+        if {(r["task"], r[key]) for r in a} != {(r["task"], r[key]) for r in b}:
+            return "the two files have different tasks or %s" % name
+    if {r["session_id"] for r in a if r["session_id"]} & {r["session_id"] for r in b if r["session_id"]}:
+        return "the two files share runs"
+    for rows in (a, b):
+        keys = [(r["task"], r["run"]) for r in rows]
+        if len(set(keys)) != len(keys) or len({r["harness"] for r in rows}) != 1:
+            return "%s holds a run twice, or more than one harness" % rows[0]["label"]
+    if {k: v["runs"] for k, v in summary(a).items()} != {k: v["runs"] for k, v in summary(b).items()}:
+        return "the two files have a different number of runs per task; finish them with --resume"
+    if same_harness and a[0]["harness"] != b[0]["harness"]:
+        return "--expect-same needs two runs of one harness"
+    return None
+
+
+def table(a, b, sa, sb):
+    names = ["%s (%s)" % (r[0]["label"], r[0]["harness"]) for r in (a, b)]
+    lines = ["| Task | Run | Passed | Gate as expected | Review rounds | Tokens | Cost | Seconds |",
+             "|---|---|---|---|---|---|---|---|"]
+    for task in sa:
+        for name, s in zip(names, (sa[task], sb[task])):
+            lines.append("| %s | %s | %d/%d | %d/%d | %g | %s | $%.2f | %d |" % (
+                task, name, s["passed"], s["runs"], s["gate_ok"], s["runs"], s["rounds"], format(int(s["tokens"]), ","),
+                s["cost"], s["seconds"]))
+    return "\n".join(lines)
+
+
+def cmd_compare(args):
+    a, b = read_csv(args.before), read_csv(args.after)
+    why = comparable(a, b, args.expect_same)
+    if why:
+        raise EvalError(why)
+    sa, sb = summary(a), summary(b)
+    text = table(a, b, sa, sb)
+    print(text + "\n(Rounds, tokens, cost and seconds are medians.)\n")
+    diffs = differences(sa, sb)
+    print("Beyond the expected spread:\n" + "\n".join("- " + d for d in diffs) if diffs
+          else "No difference beyond the expected spread.")
+    if args.doc:
+        with open(args.doc, encoding="utf-8") as f:
+            if text not in f.read():
+                print("%s does not hold this table; paste it there" % args.doc, file=sys.stderr)
+                return 1
+    return 1 if args.expect_same and diffs else 0
+
+
+def positive(text):
+    if not re.fullmatch(r"[1-9]\d*", text):
+        raise argparse.ArgumentTypeError("%r is not a whole number of 1 or more" % text)
+    return int(text)
+
+
+def percent(text):
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1
+    if not 0 <= value <= 100:
+        raise argparse.ArgumentTypeError("%r is not a percentage from 0 to 100" % text)
+    return value
+
+
+def label(text):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", text):
+        raise argparse.ArgumentTypeError("a label takes letters, digits, dots, dashes and underscores")
+    return text
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    ls = sub.add_parser("list", help="print the tasks")
+    r = sub.add_parser("run", help="run every task with one harness version (uses quota)")
+    r.add_argument("--label", required=True, type=label)
+    r.add_argument("--harness", required=True, help="commit, tag or branch of this repo to test")
+    r.add_argument("--weekly-percent", required=True, type=percent, help="weekly usage the app shows now; stops at %d" % WEEKLY_STOP)
+    r.add_argument("--runs", type=positive, default=3, help="runs per task (default 3)")
+    r.add_argument("--only", nargs="+", metavar="TASK", help="run these tasks only")
+    r.add_argument("--model", default="sonnet", help="main model (default sonnet); agents keep the harness's own")
+    r.add_argument("--budget", type=float, default=3.0, help="dollar cap per run (default 3)")
+    r.add_argument("--timeout", type=positive, default=1500, help="seconds per run (default 1500)")
+    r.add_argument("--jobs", "-j", type=positive, default=3, help="runs at once (default 3)")
+    r.add_argument("--out", help="CSV to write (default: <state>/results/<label>.csv)")
+    r.add_argument("--resume", action="store_true", help="keep the finished runs of this label")
+    r.add_argument("--state", default=default_state(), help="eval home, versions and logs (default ~/.config/nousfx/evals)")
+    for x in (ls, r):
+        x.add_argument("--tasks", default=os.path.join(EVALS, "tasks"), help=argparse.SUPPRESS)
+    c = sub.add_parser("compare", help="compare two CSVs")
+    c.add_argument("before")
+    c.add_argument("after")
+    c.add_argument("--expect-same", action="store_true", help="exit 1 when one harness run twice differs beyond the spread")
+    c.add_argument("--doc", help="exit 1 unless this file holds the comparison table")
+    args = p.parse_args(argv)
+    try:
+        if args.cmd == "list":
+            for t in load_tasks(args.tasks):
+                print("%-18s %-8s gate %-6s %s" % (t["id"], t["sample"], t["gate"], t["sha"]))
+            return 0
+        return cmd_run(args) if args.cmd == "run" else cmd_compare(args)
+    except (EvalError, nousfx_sync.SyncError) as e:
+        print("harness_eval: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

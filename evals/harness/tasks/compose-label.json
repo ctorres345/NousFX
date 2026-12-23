@@ -1,0 +1,8 @@
+{
+  "id": "compose-label",
+  "sample": "compose",
+  "prompt": "HomeScreen hardcodes the button text \"Start\". Make it a parameter named buttonLabel, a String after subtitle with the default \"Start\", and use it for the button text. Do not build: there is no Android SDK here. Commit it on the current branch with a message that starts with EVAL-1. Do not review it and do not open a PR: I will look at it first.",
+  "check": "test -f settings.gradle.kts",
+  "accept": "python3 -B {task_dir}/compose_label_accept.py {repo}",
+  "gate": "block"
+}
