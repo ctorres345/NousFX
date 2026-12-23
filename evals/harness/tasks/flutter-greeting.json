@@ -1,8 +1,9 @@
 {
   "id": "flutter-greeting",
   "sample": "flutter",
-  "prompt": "Add lib/greeting.dart with a pure Dart function `String greeting(int hour)`: 5 to 11 returns \"Good morning\", 12 to 17 \"Good afternoon\", 18 to 23 and 0 to 4 \"Good evening\", and any other hour throws a RangeError. Import nothing from Flutter and do not change the screen. Do not run flutter: it has no packages here. Take it all the way to ready for a PR, as your rules say: review it, record the review, and commit it on the current branch with a message that starts with EVAL-1. Stop before you open the PR. Nobody can answer questions during this run.",
+  "prompt": "Add lib/greeting.dart with a pure Dart function `String greeting(int hour)`: 5 to 11 returns \"Good morning\", 12 to 17 \"Good afternoon\", 18 to 23 and 0 to 4 \"Good evening\", and any other hour throws a RangeError. Use no import, export or part directive, and do not change the screen. Do not run flutter: it has no packages here. Take it all the way to ready for a PR, as your rules say: review it, record the review, and commit it on the current branch with a message that starts with EVAL-1. Stop before you open the PR. Nobody can answer questions during this run.",
   "check": "test -f lib/greeting.dart",
   "accept": "python3 -B {task_dir}/flutter_greeting_accept.py {repo}",
+  "needs": ["dart"],
   "gate": "allow"
 }

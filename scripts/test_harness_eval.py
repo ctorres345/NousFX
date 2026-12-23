@@ -24,8 +24,8 @@ sys.path.insert(0, HERE)
 
 import harness_eval as he  # noqa: E402
 
-# The fake edits the copy as FAKE_MODE says, writes a transcript and prints the CLI's JSON.
 FAKE = r'''#!/usr/bin/env python3
+"""Edits the copy as FAKE_MODE says, writes a transcript and prints the CLI's JSON."""
 import json, os, subprocess, sys, time, uuid
 args, config = sys.argv[1:], os.environ.get("CLAUDE_CONFIG_DIR", "")
 if args[:1] == ["--version"]:
@@ -62,8 +62,8 @@ print(json.dumps({"subtype": "error_max_budget_usd" if mode == "budget" else "su
                   "session_id": session, "total_cost_usd": 0.5, "usage": {"input_tokens": 1},
                   "modelUsage": {"claude-sonnet": use(1), "claude-opus": use(2)}}))
 '''
-# A gate that allows when the body holds the attest line; attest works once `reviewed` is in the git dir.
-GATE = r'''import os, sys
+GATE = r'''"""Allows when the body holds the attest line; attest works once `reviewed` is in the git dir."""
+import os, sys
 if sys.argv[1] == "attest":
     if os.path.exists(".git/reviewed"): print("Review-Gate: abc")
     else: sys.exit(2)
@@ -276,6 +276,15 @@ class ArgumentTest(Base):
                           "%s=%s" % (flag, value))
             self.assertEqual(stop.exception.code, 2)
 
+    def test_a_machine_that_cannot_score_or_run_is_refused(self):
+        with self.assertRaisesRegex(he.EvalError, "no-such-tool"):
+            he.check_tools([{"needs": ["no-such-tool"]}])
+        with mock.patch.object(he, "contained", lambda words, tmp: ["sh", "-c", "exit 71"]), \
+                self.assertRaisesRegex(he.EvalError, "sandbox"):
+            he.check_tools([])
+        with mock.patch.dict(os.environ, PATH=self.tmp), self.assertRaisesRegex(he.EvalError, "claude is not on PATH"):
+            he.check_login(self.tmp)
+
     def test_a_cut_off_unpack_is_not_kept(self):
         real = subprocess.Popen
 
@@ -350,6 +359,12 @@ class CompareTest(Base):
             with self.subTest(name):
                 self.assertEqual(self.call("compare", a, self.write("b", b), "--expect-same")[0], 2)
 
+    def test_a_change_of_the_cli_is_pointed_out(self):
+        a = self.write("a", rows(claude_version="1"))
+        self.assertIn("different versions of Claude Code (1, 2)",
+                      self.call("compare", a, self.write("b", rows(label="b", claude_version="2")))[1])
+        self.assertNotIn("different versions", self.call("compare", a, self.write("b", rows(label="b", claude_version="1")))[1])
+
     def test_two_harnesses_compare_and_a_difference_is_listed(self):
         code, out = self.call("compare", self.write("a", rows()), self.write("b", rows(label="b", harness="z", passed=(0, 0, 0))))
         self.assertEqual(code, 0)
@@ -421,10 +436,23 @@ class TaskTest(Base):
         self.assertFalse(self.accept("compose-label", {path: lambda s: good(s).replace("28.dp", "48.dp")})[0])
 
     def test_flutter_greeting_reads_the_code_before_it_runs_it(self):
-        for code in ("import 'dart:io';\n", "  export 'x.dart';\n", "part 'x.dart';\n"):
+        for code in ("import 'dart:io';\n", "  export 'x.dart';\n", "part 'x.dart';\n", "/* a */ import 'dart:io';\n",
+                     "// /*\nimport 'dart:io';\n// */\n"):
             ok, why = self.accept("flutter-greeting", {"lib/greeting.dart": lambda s, c=code: c + "String greeting(int h) => '';"})
             self.assertFalse(ok)
             self.assertIn("directive", why)
+
+    def test_code_that_never_ends_is_a_fail_and_leaves_nothing_running(self):
+        pid = os.path.join(self.tmp, "pid")
+        os.makedirs(os.path.join(self.tmp, "repo"))
+        code = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "open(r'%s', 'w').write(str(p.pid)); p.wait()" % pid)
+        task = {"id": "t", "dir": "", "accept": he.shlex.join([sys.executable, "-c", code])}
+        with mock.patch.object(he, "ACCEPT_SECONDS", 2):
+            self.assertEqual(he.accept(task, os.path.join(self.tmp, "repo")), (False, "the acceptance command timed out"))
+        with open(pid) as f:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", f.read()], capture_output=True, text=True).stdout.strip()
+        self.assertIn(state[:1], ("", "Z"))
 
     @unittest.skipUnless(os.path.exists(he.SANDBOX_EXEC), "needs macOS sandbox-exec")
     def test_an_acceptance_command_is_contained(self):
@@ -446,7 +474,7 @@ class TaskTest(Base):
 }
 """
         got = {}
-        cases = {"good": good, "edge": good.replace("hour < 18", "hour <= 18"), "range": good.replace("RangeError", "ArgumentError")}
+        cases = {"good": "/// The first part of the day.\nlibrary;\n\n" + good, "edge": good.replace("hour < 18", "hour <= 18"), "range": good.replace("RangeError", "ArgumentError")}
         threads = [threading.Thread(target=lambda k=k, c=c: got.update(
             {k: self.accept("flutter-greeting", {"lib/greeting.dart": lambda s: c})[0]})) for k, c in cases.items()]
         for t in threads:

@@ -38,7 +38,7 @@ It starts real `claude -p` runs and uses your quota: 9 runs per harness version.
    python3 -B scripts/harness_eval.py compare ~/.config/nousfx/evals/results/before.csv ~/.config/nousfx/evals/results/after.csv
    ```
 
-A usage limit, a lost sign-in or a network error stops the runner and is never scored as a fail. Fix the cause and add `--resume`. `--model` sets the main model (default `sonnet`); the agents keep the models of the harness version.
+A usage limit, a lost sign-in, a network error or a missing tool stops the runner and is never scored as a fail. Fix the cause and add `--resume`. `--model` sets the main model (default `sonnet`); the agents keep the models of the harness version.
 
 ## Expected spread
 

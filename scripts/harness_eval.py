@@ -47,6 +47,7 @@ FIELDS = ("label", "harness", "task", "task_sha", "run", "model", "passed", "gat
 TOKEN_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
 AGENT_CAP_SUBTYPES = ("error_max_budget_usd", "error_max_turns")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+ACCEPT_SECONDS = 300
 KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
 SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
 
@@ -148,6 +149,8 @@ def clean_env(home):
 
 
 def check_login(home):
+    if not shutil.which("claude"):
+        raise EvalError("claude is not on PATH")
     r = subprocess.run(["claude", "auth", "status"], env=clean_env(home), capture_output=True, text=True)
     try:
         ok = json.loads(r.stdout).get("loggedIn") is True
@@ -159,24 +162,29 @@ def check_login(home):
                         "claude auth login" % (shlex.quote(config), shlex.quote(config)))
 
 
+def unpack(sha, version):
+    """Unpack a commit into the folder `version`: whole or not at all, so a cut-off unpack is never taken for a version."""
+    os.makedirs(os.path.dirname(version), exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=os.path.dirname(version))
+    try:
+        with subprocess.Popen(["git", "-C", ROOT, "archive", sha], stdout=subprocess.PIPE, env=plain_env()) as p:
+            with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+                tar.extractall(tmp, filter="tar")
+        failed = p.returncode != 0
+    except tarfile.TarError:
+        failed = True
+    if failed:
+        shutil.rmtree(tmp)
+        raise EvalError("git archive of %s failed" % sha[:9])
+    os.rename(tmp, version)
+
+
 def load_harness(ref, state, home, prefix):
     """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha."""
     sha = run_git(ROOT, "rev-parse", "--verify", ref + "^{commit}")
     version = os.path.join(state, "versions", sha)
     if not os.path.isdir(version):
-        os.makedirs(os.path.dirname(version), exist_ok=True)
-        tmp = tempfile.mkdtemp(dir=os.path.dirname(version))
-        try:
-            with subprocess.Popen(["git", "-C", ROOT, "archive", sha], stdout=subprocess.PIPE, env=plain_env()) as p:
-                with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
-                    tar.extractall(tmp, filter="tar")
-            failed = p.returncode != 0
-        except tarfile.TarError:
-            failed = True
-        if failed:
-            shutil.rmtree(tmp)
-            raise EvalError("git archive of %s failed" % sha[:9])
-        os.rename(tmp, version)  # whole or absent: a stopped unpack is never taken for a version
+        unpack(sha, version)
     clear_home(home)
     sync_state = os.path.join(state, "sync-state", sha)
     clear_folder(sync_state, ("outside-skills",))
@@ -261,23 +269,32 @@ def claude_command(task, home, model, budget):
             "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home))]
 
 
-def run_claude(cmd, cwd, env, timeout):
-    """(result dict, note). A run past its time cap gives ({}, "timeout"); an outage raises EvalError."""
-    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True, start_new_session=True)
+def run_capped(cmd, timeout, **kw):
+    """(exit code, stdout, stderr), or None when the command ran past `timeout`; its whole process group is killed then."""
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True, **kw)
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(p.pid, signal.SIGKILL)
         p.communicate()
+        return None
+    return p.returncode, out, err
+
+
+def run_claude(cmd, cwd, env, timeout):
+    """(result dict, note). A run past its time cap gives ({}, "timeout"); an outage raises EvalError."""
+    ended = run_capped(cmd, timeout, cwd=cwd, env=env)
+    if ended is None:
         return {}, "timeout"
+    code, out, err = ended
     try:
         data = json.loads(out)
     except ValueError:
         data = None
     if not isinstance(data, dict):
-        raise EvalError("claude gave no JSON result (exit %s): %s" % (p.returncode, (err or out).strip()[:300]))
+        raise EvalError("claude gave no JSON result (exit %s): %s" % (code, (err or out).strip()[:300]))
     if data.get("subtype") in AGENT_CAP_SUBTYPES:
         return data, data["subtype"]
     if data.get("is_error") or data.get("subtype") != "success":
@@ -337,12 +354,22 @@ def accept_env(tmp):
 def accept(task, repo):
     tmp = os.path.dirname(repo)
     words = [w.replace("{task_dir}", task["dir"]).replace("{repo}", repo) for w in shlex.split(task["accept"])]
-    try:
-        r = subprocess.run(contained(words, tmp), cwd=tmp, env=accept_env(tmp),
-                           capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise EvalError("the acceptance command of %s did not run: %s" % (task["id"], e))
-    return r.returncode == 0, (r.stderr or r.stdout).strip()
+    ended = run_capped(contained(words, tmp), ACCEPT_SECONDS, cwd=tmp, env=accept_env(tmp))
+    if ended is None:
+        return False, "the acceptance command timed out"
+    code, out, err = ended
+    return code == 0, (err or out).strip()
+
+
+def check_tools(tasks):
+    """Refuse to start when this machine cannot score a task: that would read as the agent's fail."""
+    missing = sorted({t for task in tasks for t in task.get("needs", []) if not shutil.which(t)})
+    if missing:
+        raise EvalError("not on PATH, and a task needs it: %s" % ", ".join(missing))
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run(contained([sys.executable, "-c", ""], os.path.realpath(tmp)), capture_output=True, text=True)
+    if r.returncode != 0:
+        raise EvalError("the acceptance sandbox does not start: %s" % r.stderr.strip()[:300])
 
 
 def run_task(task, n, args, home, sha, prefix, logs):
@@ -385,6 +412,11 @@ def read_csv(path):
     return rows
 
 
+def gate_prefix():
+    """The branch prefix of the real local.toml: the gate reads that file, whatever home the run has."""
+    return nousfx_prefix.resolve(os.path.join(nousfx_sync.user_home(), ".config", "nousfx"), nousfx_sync.SyncError)[0]
+
+
 def cmd_run(args):
     if args.weekly_percent >= WEEKLY_STOP:
         raise EvalError("weekly usage is at %d%%, and evals stop at %d%%. Wait for the reset." % (args.weekly_percent, WEEKLY_STOP))
@@ -395,8 +427,8 @@ def cmd_run(args):
     if os.path.exists(out) and not args.resume:
         raise EvalError("%s exists; pick a new label, or add --resume" % out)
     check_home(home)
-    real_state = os.path.join(nousfx_sync.user_home(), ".config", "nousfx")
-    prefix = nousfx_prefix.resolve(real_state, nousfx_sync.SyncError)[0]  # the gate reads the real local.toml too
+    check_tools(tasks)
+    prefix = gate_prefix()
     with home_lock(state):
         check_login(home)
         sha = load_harness(args.harness, state, home, prefix)
@@ -523,6 +555,9 @@ def cmd_compare(args):
     diffs = differences(sa, sb)
     print("Beyond the expected spread:\n" + "\n".join("- " + d for d in diffs) if diffs
           else "No difference beyond the expected spread.")
+    versions = sorted({r["claude_version"] for r in a + b})
+    if len(versions) > 1:
+        print("Note: these runs used different versions of Claude Code (%s), which can explain a difference too." % ", ".join(versions))
     if args.doc:
         with open(args.doc, encoding="utf-8") as f:
             if text not in f.read():

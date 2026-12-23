@@ -6,7 +6,7 @@ How to read this, and the expected spread: [README.md](README.md). Rounds, token
 
 NFX-58 cut the global `CLAUDE.md` from 9,026 to 4,194 bytes. Did it make the agent worse?
 
-**No difference beyond the expected spread.** Every run passed and the gate always answered as expected, with both versions. Main model `sonnet`, Claude Code 2.1.355, 27 runs, $5.59 at list price.
+**No difference beyond the expected spread.** Every run passed and the gate always answered as expected, with both versions. Main model `sonnet`, Claude Code 2.1.355, 27 runs, $5.58 at list price.
 
 | Task | Run | Passed | Gate as expected | Review rounds | Tokens | Cost | Seconds |
 |---|---|---|---|---|---|---|---|
@@ -40,4 +40,5 @@ Files: [after](results/nfx58-after.csv), [repeat](results/nfx58-after-repeat.csv
 - Tokens and cost move a lot between runs of one version: the median cost of `flutter-greeting` went from $0.58 to $0.34 with nothing changed. Do not read the token columns as savings.
 - Three runs per task find big differences only.
 - One number was corrected after the runs. The runner first counted 4 review rounds in run 1 of `flutter-greeting` (after), because the agent used `reviewer` agents for the parallel passes of `simplify`. I fixed the count and applied it to all 27 transcripts; only that row changed, from 4 to 1. The median was 1 both ways, and the expected spread was not touched.
-- The runner was cleaned up during and after these runs (its isolation and the clearing of the eval home, not the tasks). One more unscored set with the final code gave the same passes and gate results.
+- The runner was cleaned up during and after these runs (its isolation and the clearing of the eval home, not the tasks). One more unscored set after that gave the same passes and gate results.
+- The review of this work then fixed the `flutter-greeting` task (its prompt and its acceptance script), so it has a new version. New runs compare with each other, not with these files; the three files here share one version.
