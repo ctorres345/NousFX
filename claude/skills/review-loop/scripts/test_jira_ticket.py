@@ -348,6 +348,10 @@ class Markdown(unittest.TestCase):
             {"type": "taskItem", "content": [text("a"), {"type": "hardBreak"}, text("## x")]}]}),
             "* [ ] a  \n  \\## x\n")
 
+    def test_a_line_break_in_a_heading_starts_no_heading(self):
+        self.assertEqual(self.md({"type": "heading", "attrs": {"level": 3}, "content": [
+            text("s"), {"type": "hardBreak"}, text("## Next")]}), "### s ## Next\n")
+
     def test_an_unknown_block_keeps_its_text(self):
         self.assertEqual(self.md({"type": "newThing", "content": [para(text("a"))]}), "a\n")
         self.assertEqual(self.md({"type": "newThing", "attrs": {}}, para(text("b"))), "[newThing]\n\nb\n")

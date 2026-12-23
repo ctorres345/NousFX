@@ -161,7 +161,7 @@ def block(node):
     """One ADF block. A type with no rule here (panel, expand, a later one) keeps its text, or its name if it has none."""
     kind, content, attrs = node["type"], node.get("content") or [], node.get("attrs") or {}
     if kind == "heading":
-        return "#" * attrs.get("level", 1) + " " + inline(content)
+        return "#" * attrs.get("level", 1) + " " + " ".join(inline(content).split())
     if kind == "paragraph":
         return escaped(content)
     if kind == "codeBlock":
