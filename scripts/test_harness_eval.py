@@ -326,6 +326,13 @@ class RealHarnessTest(Base):
         self.assertIn("review-gate.py", text)
         self.assertNotIn(he.nousfx_sync.DRIFT_HOOK, text)
         self.assertTrue(os.path.exists(os.path.join(home, ".claude", "skills", "review-loop", "SKILL.md")))
+        self.assertNotIn("claude-review-ok", " ".join(json.loads(text)["permissions"]["deny"]))
+        self.assertIn("Read(//**/.env*)", json.loads(text)["permissions"]["deny"])
+        guard = [h["command"] for g in json.loads(text)["hooks"]["PreToolUse"] for h in g["hooks"] if "eval-gate-files" in h["command"]]
+        for name, code in (("claude-review-ok", 2), ("via-check-skip", 2), ("notes.txt", 0)):
+            r = subprocess.run(guard[0], shell=True, input=json.dumps({"tool_input": {"file_path": "/r/.git/" + name}}),
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, code, name)
 
 
 class CompareTest(Base):
@@ -454,15 +461,40 @@ class TaskTest(Base):
             state = subprocess.run(["ps", "-o", "stat=", "-p", f.read()], capture_output=True, text=True).stdout.strip()
         self.assertIn(state[:1], ("", "Z"))
 
+    def test_git_settings_of_the_agent_do_not_run_on_the_host(self):
+        ran = os.path.join(self.tmp, "ran")
+        repo = shutil.copytree(self.repos["web-title"], os.path.join(self.tmp, "repo"))
+        with open(os.path.join(repo, ".git", "config")) as f:
+            original = f.read()
+        evil = original + "[core]\n\tfsmonitor = touch '%s'\n" % ran
+        put(os.path.join(repo, ".git", "config"), evil)
+        he.run_git(repo, "status")
+        self.assertTrue(os.path.exists(ran), "the attack does not work, so this test proves nothing")
+        os.remove(ran)
+        he.restore_git_config(repo, original)
+        he.run_git(repo, "status")
+        self.assertFalse(os.path.exists(ran))
+        os.rename(os.path.join(repo, ".git"), os.path.join(repo, "moved"))
+        put(os.path.join(repo, ".git"), "gitdir: moved\n")
+        with self.assertRaises(he.EvalError):
+            he.restore_git_config(repo, original)
+
     @unittest.skipUnless(os.path.exists(he.SANDBOX_EXEC), "needs macOS sandbox-exec")
     def test_an_acceptance_command_is_contained(self):
         outside, repo = os.path.join(self.tmp, "outside"), os.path.join(self.tmp, "run", "repo")
         os.makedirs(repo)
+        os.makedirs(os.path.join(self.tmp, "me", ".ssh"))
         for code, want in (("open(r'%s', 'w')" % outside, False), ("import socket; socket.create_server(('127.0.0.1', 0))", False),
                            ("open('inside', 'w')", True)):
             task = {"id": "t", "dir": "", "accept": he.shlex.join([sys.executable, "-c", code])}
             self.assertEqual(he.accept(task, repo)[0], want, code)
         self.assertFalse(os.path.exists(outside))
+        put(os.path.join(self.tmp, "me", ".ssh", "id"), "secret")
+        with mock.patch.object(he.nousfx_sync, "user_home", return_value=os.path.join(self.tmp, "me")):
+            task["accept"] = he.shlex.join(["cat", os.path.join(self.tmp, "me", ".ssh", "id")])
+            ok, why = he.accept(task, repo)
+        self.assertFalse(ok)
+        self.assertNotIn("secret", why)
 
     def test_flutter_greeting_answers(self):
         if not shutil.which("dart"):

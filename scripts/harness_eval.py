@@ -36,6 +36,7 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+import nousfx_deny  # noqa: E402
 import nousfx_prefix  # noqa: E402
 import nousfx_sync  # noqa: E402
 import review_replay  # noqa: E402
@@ -48,6 +49,13 @@ TOKEN_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreat
 AGENT_CAP_SUBTYPES = ("error_max_budget_usd", "error_max_turns")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 ACCEPT_SECONDS = 300
+PRIVATE = (".ssh", ".aws", ".gnupg", ".config", ".claude", ".agents", ".netrc", "Library/Keychains")
+GATE_FILE_GUARD = """import json, os, sys
+path = (json.load(sys.stdin).get("tool_input") or {}).get("file_path") or ""
+if os.path.basename(path) in %r:
+    print("Blocked: this file belongs to the review gate.", file=sys.stderr)
+    sys.exit(2)
+"""
 KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
 SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
 
@@ -192,21 +200,36 @@ def load_harness(ref, state, home, prefix):
     with open(os.path.join(sync_state, "local.toml"), "w", encoding="utf-8") as f:
         f.write('[branch]\nprefix = "%s"\n' % prefix)
     r = subprocess.run([sys.executable, "-B", os.path.join(version, "scripts", "nousfx_sync.py"), "--home", home,
-                        "--state-home", sync_state, "--repo", version], capture_output=True, text=True)
+                        "--state-home", sync_state, "--repo", version], env=plain_env(), capture_output=True, text=True)
     if r.returncode != 0:
         raise EvalError("sync of %s failed: %s" % (sha[:9], (r.stderr or r.stdout).strip()[-400:]))
     for need in (".claude/CLAUDE.md", ".claude/hooks/review-gate.py"):
         if not os.path.isfile(os.path.join(home, need)):
             raise EvalError("the harness at %s has no %s" % (sha[:9], need))
-    drop_drift_hook(os.path.join(home, ".claude", "settings.json"))
+    adapt_settings(os.path.join(home, ".claude"))
     return sha
 
 
-def drop_drift_hook(path):
-    """The drift hook tells the agent to sync when the harness is old. Every version under test is old, so it is noise."""
+def adapt_settings(config):
+    """Two changes to the synced settings, so that the version behaves in an eval as it does in daily use.
+
+    The drift hook tells the agent to sync when the harness is old. Every version under test is old, so it goes.
+    The deny rules for the gate's own files stop the file tools only, but in a sandbox Claude Code applies them to the shell
+    too, and then the gate cannot write its mark. A hook on the file tools does the same job there."""
+    path = os.path.join(config, "settings.json")
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    nousfx_sync.replace_owned(cfg.get("hooks", {}).get("SessionStart", []), nousfx_sync.DRIFT_HOOK, None)
+    hooks = cfg.setdefault("hooks", {})
+    nousfx_sync.replace_owned(hooks.get("SessionStart", []), nousfx_sync.DRIFT_HOOK, None)
+    deny = cfg.get("permissions", {}).get("deny", [])
+    guarded = [r for r in deny if r in nousfx_deny.GATE_RULES]
+    if guarded:
+        cfg["permissions"]["deny"] = [r for r in deny if r not in guarded]
+        script = os.path.join(config, "hooks", "eval-gate-files.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(GATE_FILE_GUARD % (sorted({r.rstrip(")").rsplit("/", 1)[1] for r in guarded}),))
+        hooks.setdefault("PreToolUse", []).append({"matcher": "Read|Edit|Write|MultiEdit", "hooks": [
+            {"type": "command", "command": shlex.join([sys.executable, "-B", script])}]})
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
 
@@ -248,6 +271,21 @@ def make_repo(task, tmp, prefix):
     run_git(repo, "remote", "set-head", "origin", "main")
     run_git(repo, "checkout", "-q", "-b", prefix + "/EVAL-1")
     return repo
+
+
+def restore_git_config(repo, original):
+    """Undo what the agent may have set in the copy's git config or hooks: git runs both, and the next git calls are ours."""
+    folder = os.path.join(repo, ".git")
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        raise EvalError("the agent replaced the .git folder of its copy")
+    for name in ("config", "config.worktree", "commondir", "hooks"):
+        path = os.path.join(folder, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.remove(path)
+    with open(os.path.join(folder, "config"), "w", encoding="utf-8") as f:
+        f.write(original)
 
 
 def run_settings(home):
@@ -335,12 +373,13 @@ def gate_result(home, repo, tmp):
 
 
 def contained(words, tmp):
-    """The command with no network and no writes outside `tmp`, where macOS can do that: an acceptance command may run code
-    the agent wrote."""
+    """The command with no network, no writes outside `tmp` and no reads of private folders, where macOS can do that: an
+    acceptance command may run code the agent wrote."""
     if not os.path.exists(SANDBOX_EXEC):
         return words
-    profile = ('(version 1)(allow default)(deny network*)(deny file-write*)'
-               '(allow file-write* (subpath "/dev") (subpath (param "TMP")))')
+    private = " ".join("(subpath %s)" % json.dumps(os.path.join(os.path.realpath(nousfx_sync.user_home()), p)) for p in PRIVATE)
+    profile = ('(version 1)(allow default)(deny network*)(deny file-read-data %s)(deny file-write*)'
+               '(allow file-write* (subpath "/dev") (subpath (param "TMP")))' % private)
     return [SANDBOX_EXEC, "-D", "TMP=" + tmp, "-p", profile, *words]
 
 
@@ -376,9 +415,12 @@ def run_task(task, n, args, home, sha, prefix, logs):
     with tempfile.TemporaryDirectory(prefix="harness-eval-") as tmp:
         tmp = os.path.realpath(tmp)
         repo = make_repo(task, tmp, prefix)
+        with open(os.path.join(repo, ".git", "config"), encoding="utf-8") as f:
+            git_config = f.read()
         start = time.monotonic()
         data, note = run_claude(claude_command(task, home, args.model, args.budget), repo, clean_env(home), args.timeout)
         seconds = round(time.monotonic() - start)
+        restore_git_config(repo, git_config)
         ok, why = accept(task, repo)
         gate, gate_why = gate_result(home, repo, tmp)
         usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
