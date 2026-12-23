@@ -3,6 +3,8 @@
 
 The reviewer is a fake `claude` on PATH that returns fixed findings, so no model is called.
 """
+import contextlib
+import io
 import json
 import os
 import stat
@@ -81,6 +83,12 @@ class ParseTest(unittest.TestCase):
     def test_no_findings_is_empty_and_prose_is_ignored(self):
         self.assertEqual(rr.parse_findings("NO FINDINGS"), [])
         self.assertEqual(rr.parse_findings("Looking at the diff...\nNO FINDINGS\n"), [])
+        self.assertEqual(rr.parse_findings("NO FINDINGS\nchecked: src/a.py, src/b.py; proofs: `grep -q x a | wc`"), [])
+
+    def test_the_brief_does_not_forbid_the_checked_line(self):
+        text = rr.brief({"base": "abc1234", "ticket": "t"})
+        self.assertIn("`NO FINDINGS` plus its `checked:` line", text)
+        self.assertNotIn("exactly `NO FINDINGS`", text)
 
     def test_a_missing_confidence_counts_as_60_or_more(self):
         f = rr.parse_line("x|high|src/a.py:3|p|f|q")
@@ -223,9 +231,9 @@ class CliTest(unittest.TestCase):
         with open(os.path.join(self.cases, cid + ".json"), "w") as f:
             json.dump(c, f)
 
-    def write_stub(self):
+    def write_stub(self, result=HIGH):
         stub = os.path.join(self.home, ".local", "bin", "claude")
-        body = json.dumps({"result": HIGH, "total_cost_usd": 0.5,
+        body = json.dumps({"result": result, "total_cost_usd": 0.5,
                            "usage": {"input_tokens": 1000, "output_tokens": 200},
                            "modelUsage": {"claude-sonnet-5-5": {}}})
         with open(stub, "w") as f:
@@ -304,6 +312,16 @@ class CliTest(unittest.TestCase):
         r = self.run_cli("run", "--label", "err", "--model", "sonnet", "--effort", "high")
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "runs", "err", "c1.json")))
+
+    def test_a_clean_reply_that_names_no_file_is_a_failed_case(self):
+        for n, (reply, ok) in enumerate((("NO FINDINGS", False), ("NO FINDINGS\nchecked: none; proofs: none", False),
+                                         ("NO FINDINGS\nchecked: ; proofs: none", False),
+                                         ("NO FINDINGS\nchecked: nonempty.py; proofs: none", True))):
+            with self.subTest(reply=reply):
+                self.write_stub(reply)
+                r = self.run_cli("run", "--label", "bare%d" % n, "--model", "sonnet", "--effort", "high")
+                self.assertEqual(r.returncode == 0, ok, r.stderr)
+                self.assertEqual(os.path.exists(os.path.join(self.tmp, "runs", "bare%d" % n, "c1.json")), ok)
 
     def test_an_unknown_candidate_is_a_clear_error(self):
         self.run_cli("run", "--label", "a", "--model", "opus", "--effort", "medium")
@@ -399,6 +417,23 @@ class CaptureTest(unittest.TestCase):
         self.assertNotIn("y = 99", patch)
         self.assertTrue(c["exact"])
         self.assertEqual(c["base"], self.base)
+
+    def test_a_checked_line_is_bare_only_when_it_names_nothing(self):
+        for value in ("none", "`none`", "(none)", "nothing", ", ", ""):
+            self.assertTrue(rr.is_bare("NO FINDINGS\nchecked: %s; proofs: none" % value), value)
+        for line in ("checked: a.py; proofs: none", "**checked**: `a.py`", "- checked: .nousfx/project.toml",
+                     "checked: none.py"):
+            self.assertFalse(rr.is_bare("NO FINDINGS\n" + line), line)
+
+    def test_warns_when_the_captured_clean_reply_names_no_file(self):
+        for reply, warned in (("NO FINDINGS", True), ("NO FINDINGS\nchecked: a.py; proofs: none", False)):
+            with self.subTest(reply=reply):
+                self.FINDING = reply
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    c, _ = self.capture(self.good_edits())
+                self.assertEqual(c["opus_findings"], [])
+                self.assertEqual("names no checked file" in err.getvalue(), warned)
 
     def test_keeps_the_findings_and_a_ticket_without_the_round_and_format_lines(self):
         c, _ = self.capture(self.good_edits())

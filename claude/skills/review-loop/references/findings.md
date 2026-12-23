@@ -1,4 +1,12 @@
-Read this before the Delta round and just before `--mark` in Record the review (NFX-344). It holds the delta round's edge cases and says how to log each finding's outcome and put the findings table in the PR body. "Step 1" means SKILL.md's Step 1 section.
+Read this when a reviewer answers a bare `NO FINDINGS` (NFX-330), before the Delta round and just before `--mark` in Record the review (NFX-344). It holds the delta round's edge cases and says how to log each finding's outcome and put the findings table in the PR body. "Step 1" means SKILL.md's Step 1 section.
+
+## Clean replies
+A clean reply is two lines: `NO FINDINGS`, then `checked: <files read>; proofs: <proofs judged, or none>`. It is bare when the `checked:` line is missing, names no file (`none` included) or names none in the scope. This holds for every reviewer call: each round, the delta round and the `reviewer-deep` final pass. Argon and the Gemini code check have their own format.
+- A bare reply is no review and no report: the snapshot tree written before it is not `<tree1>`, and it is logged neither as a finding nor as `--none`.
+- Make a fresh call to the same reviewer with the same brief. Do not ask the same agent for the missing line: it could write one without reading anything. The new call does not count as a round, so Tier 0 gets it too.
+- If the second reply is bare too, stop and tell the user that the reviewer did not run: no `--mark`, no success report, and never as `--none` in the log. In the delta round, go on as if the second call gave none in the "gives no report" line below: no third call.
+- Exception: a bare `reviewer-deep` reply gets no fresh call without a new yes from the user (`references/fable.md`). The final pass is optional: say it did not run and go on. In the same way, a bare tie-breaker reply settles nothing: decide that finding as `references/fable.md` says for a user who says no.
+- The line is a claim, not proof: it catches empty replies, not false ones.
 
 ## Delta round details
 - After `<tree2>` is written and before the reviewer call, run `scripts/testfail.py delta --tree1 <tree1>` and act on its line (Before the delta round, in `references/testfail.md`): a fix to a check needs a test that fails on `<tree1>` and one of the nearest case it must still refuse or keep. "No suite run here" in SKILL.md is about the round after that call. Give the reviewer the line and the nearest cases.
