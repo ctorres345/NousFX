@@ -12,6 +12,7 @@ Out: ...
 
 ## Acceptance criteria
 - [ ] Checkable behavior. Proof: `command that shows it`
+- [ ] Something that must not break (guards alone do not prove the change). Proof: guard: `command that also passes before the change`
 - [ ] Behavior only a device or network shows. Proof: manual: the step to run
 - [ ] Behavior a quota-limited or paid service shows. Proof: manual: the step Backup: a recorded output or a stubbed run
 - [ ] A speed, memory, size or battery claim. Proof: `command that exits non-zero when the number misses its target`

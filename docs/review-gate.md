@@ -120,12 +120,13 @@ prove.py run LIST ──► every `Proof:` line parses? ──► run each proof
                        │ no: refuse                     │ fail, timeout, edits files, detached HEAD: refuse, no stamp
                        │                                │ proof == [check] command and check stamp matches: reused, not run
                        └─► all pass: write signed claude-proof-pass
-prove.py attest LIST ──► stamp MAC, kind, tree, branch and proof hash match? ──► AC-Proof: n/n manual:m <tree> <sha>
+prove.py attest LIST ──► stamp MAC, kind, tree, branch and proof hash match? ──► AC-Proof: n/n [guard:g ]manual:m <tree> <sha>
 prove.py lint LIST ──► same parser, runs nothing ──► "line N: why" for each refused line (exit 2), else exit 0
 prove.py base-check LIST --base HASH ──► each command proof in a clone at HASH ──► "proof N (line L): passes on the base" refused unless guard: (exit 2)
 ```
 
 - LIST is any Markdown file holding the ticket's acceptance criteria. `Proof: \`command\`` is run at the repo top level (default 600 s each, `--timeout`). `Proof: manual: <step>` is listed and never run or counted. `Proof: manual: <step> Backup: <proof>` is the same, and `attest` lists the backup under the step; an empty or repeated `Backup:` is refused. Any other `Proof:` line is refused, so a typo cannot drop a criterion. A list with no command proof is refused.
+- `Proof: guard: \`command\`` marks a no-regression check (NFX-213, NFX-299). It runs and counts in `n/n` like a command proof, and `attest` adds `guard:g`, how many of the `n` are guards, and lists each as `guard:`. A list with no guard prints the line without `guard:`, as before NFX-299, so older lines and conditions still match. The marker is part of `<sha>`: turning a proof into a guard changes it. review-loop's reviewer does not judge whether a guard can fail, but a ticket whose only command proofs are guards is a `med`: nothing proves the change.
 - The stamp is `{kind: "proof", tree, branch, list_sha, passed, total, manual, exit, time, mac}` in the git dir. It reuses the pass stamp's helpers and key (`name=` picks the file), and the `kind` field keeps the two stamps from standing in for each other. `list_sha` is the SHA-256 of the normalized, ordered proofs, not of the file: reworded criteria keep it, a changed, added, removed or reordered proof does not. The list is read once, so the hash and the run use the same bytes.
 - A command proof that is exactly the trusted `[check]` command (after the parser strips it) is not run again when a valid `run-check --stamp` stamp matches the tree, branch and check (NFX-218). The match is `--mark`'s: the gate's `trusted_check`, `stamp_fields` (tree, branch, command, source, timeout) and `valid_stamp`, read once before any proof runs. `run` prints `proof N: reused check stamp <tree>` and counts the proof as passed; the proof stamp and the `AC-Proof:` line look the same as for a run. The check stamp is left for `--mark`. A reused proof was bound by the `[check]` timeout of the stamp run, not by `--timeout`. No stamp, a stale or forged one, another branch, a different command (other flags or arguments too), a check the default branch changed, or a gate without those helpers: the proof runs as before. testfail.py uses it to skip its with-change run on a `no` (NFX-209).
 - A proof that fails, times out, edits any file git does not ignore, or runs on a detached HEAD writes no stamp and removes an older one. The key is read before the run and the stamp is removed after it, as in the pass stamp, because a proof is branch code.
@@ -146,6 +147,7 @@ and review-loop ran "--mark --findings 0" and its output says "review recorded f
 at most N turns.
 ```
 
+- When the ticket has guards, write `AC-Proof: n/n guard:g manual:0 <tree> <sha>` in the condition, with their number.
 - `run_checks.py` is this repo's check command; in another repo, name that project's check command instead.
 - "review recorded with 0 open" is the `--mark` call with `--findings 0` that prints `review recorded for tree <tree>`; a refused mark prints an error instead, and a `--skip` adds `(skipped: ...)`, so neither counts.
 - `manual:0` means the goal fails while a manual proof is left, so a hands-off run needs command proofs only.
