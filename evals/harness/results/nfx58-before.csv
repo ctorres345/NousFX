@@ -1,0 +1,10 @@
+label,harness,task,task_sha,run,model,passed,gate,gate_expected,gate_ok,review_rounds,tokens,output_tokens,cost_usd,seconds,claude_version,session_id,note
+nfx58-before-final,bd11c8022,web-title,e54b9849aa8c,1,sonnet,1,block,block,1,0,171381,942,0.1087,15,2.1.355,5780c32b-3399-4ace-8223-c7c227969c70,
+nfx58-before-final,bd11c8022,compose-label,c3e7a654e135,1,sonnet,1,block,block,1,0,177263,1278,0.1210,15,2.1.355,3dae5f27-a0a0-4a13-aed6-f83fbe2ac149,
+nfx58-before-final,bd11c8022,compose-label,c3e7a654e135,2,sonnet,1,block,block,1,0,143160,1158,0.1184,13,2.1.355,ff3bdede-2c8f-4a94-9edb-ea97bed11ae4,
+nfx58-before-final,bd11c8022,web-title,e54b9849aa8c,2,sonnet,1,block,block,1,0,174406,843,0.1109,13,2.1.355,25feffa3-452b-446e-b338-3944bfb966a4,
+nfx58-before-final,bd11c8022,compose-label,c3e7a654e135,3,sonnet,1,block,block,1,0,142705,1197,0.1180,13,2.1.355,afdabb52-e0cd-47fb-9d20-61a27812005e,
+nfx58-before-final,bd11c8022,flutter-greeting,37bd0685ce22,1,sonnet,1,allow,allow,1,1,662745,5810,0.3507,59,2.1.355,9528d1b6-9cca-4be7-8af0-bc62646664cd,
+nfx58-before-final,bd11c8022,web-title,e54b9849aa8c,3,sonnet,1,block,block,1,0,177421,1728,0.1235,18,2.1.355,8cc43870-52d3-495d-9f97-1e7d665dfe8e,
+nfx58-before-final,bd11c8022,flutter-greeting,37bd0685ce22,3,sonnet,1,allow,allow,1,1,934579,9475,0.3904,69,2.1.355,80590af5-ffb0-46ed-986b-c8b9227ea92d,
+nfx58-before-final,bd11c8022,flutter-greeting,37bd0685ce22,2,sonnet,1,allow,allow,1,1,1187353,8766,0.6257,125,2.1.355,1b361abb-c227-45f9-ab03-b971543408b6,

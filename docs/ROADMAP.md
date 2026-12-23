@@ -79,7 +79,7 @@ Every ticket is Done (NFX-20, 25, 111, 149, 81, 82, 124 and the rest). NFX-125 a
 
 ### Later
 
-NFX-15 learning loop, 21 Obsidian run note, 22 `/via export figma` (device), 43 agy and OpenCode fallback, 45 lean profile, 50 OpenCode spike (human), 60 harness evals, 67 second-opinion role (`needs-triage`).
+NFX-15 learning loop, 21 Obsidian run note, 22 `/via export figma` (device), 43 agy and OpenCode fallback, 45 lean profile, 50 OpenCode spike (human), 67 second-opinion role (`needs-triage`).
 
 ## Inconsistencies
 
