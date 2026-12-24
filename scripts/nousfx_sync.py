@@ -709,7 +709,8 @@ def main(argv=None):
         seen_before = {p: read_or_none(p) for p in mcp_merged_files(home, project, tools)}  # before plan() reads them
         extras, prefix, board, hook_mode = {}, None, None, "keep"
         win = is_windows(args.platform)
-        skill_roots = [os.path.join(nousfx_agy.plugin_dir(home), "skills")] if "agy" in tools else []
+        agy_skills = os.path.join(nousfx_agy.plugin_dir(home), "skills")
+        skill_roots = [agy_skills] if "agy" in tools else []
         if not project:  # an explicit bad prefix stops here, before anything is written
             prefix, note = nousfx_prefix.resolve(state, SyncError)
             board, board_note = nousfx_board.locate(home, state, SyncError, win)
@@ -747,7 +748,7 @@ def main(argv=None):
                 repo, home, state, args.yes_replace, args.clean_backups, skill_roots, claude="claude" in tools,
                 extra_sources={**more, **board_src}, extra_links=more_links, adopt=set(board_src),
                 identical=lambda n, path: n in outside and nousfx_outside.same_as_lock(path, outside[n]["sha256"]),
-                keep=set(failed))
+                keep=set(failed), repair_roots=[agy_skills])
         rc = 1 if failed else 0  # a failed outside skill is reported after everything else was applied
         links = pp.links
         unrunnable = nousfx_project.not_executable(pp.executable)
@@ -815,7 +816,8 @@ def main(argv=None):
             return rc
         root = backup(state, list(todo) + [l for l, _ in links], mcp_merged, todo if project else None)
         try:
-            nousfx_skills.apply(sk, root, is_windows(args.platform), state)
+            if not project:  # a project sync plans no skill links, so it must not write their record (NFX-351)
+                nousfx_skills.apply(sk, root, is_windows(args.platform), state)
         except (OSError, RuntimeError) as e:
             raise SyncError(f"skills step failed ({e}). Run --restore to put the previous files back.")
         for line in sk.lines():
