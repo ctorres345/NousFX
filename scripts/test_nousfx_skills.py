@@ -279,7 +279,7 @@ class PinnedBase(SkillsBase):
         self.agy = os.path.join(nousfx_agy.plugin_dir(self.home), "skills")
         self.pins = {}
         root = os.path.dirname(HERE)
-        for rel in (os.path.join("overlays", "agy.overlay.md"), os.path.join("agy", "agy_gate.py")):  # for --tools agy
+        for rel in (os.path.join("overlays", "agy.overlay.md"), os.path.join("agy", "agy_gate.py")):
             with open(os.path.join(root, "harness", rel), encoding="utf-8") as f:
                 write(os.path.join(self.repo, "harness", rel), f.read())
 
@@ -320,7 +320,7 @@ class ProjectSync(PinnedBase):
         self.assertTrue(json.loads(before)["links"])
         project = os.path.join(self.tmp, "project")
         os.makedirs(project)
-        r = self.sync("--project", project, repo=os.path.dirname(HERE))  # the fixture repo has no project files
+        r = self.sync("--project", project, repo=os.path.dirname(HERE))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(os.path.exists(os.path.join(project, "AGENTS.md")))
         with open(self.manifest) as f:
@@ -356,7 +356,7 @@ class LostRecord(PinnedBase):
         folder = self.installed()
         del self.pins["pa"]
         self.write_lock()
-        self.run_ok()  # Claude only: the agy link goes too, or nothing could tell later that it was ours
+        self.run_ok("--tools", "claude")
         for path in self.paths("pa"):
             self.assertFalse(os.path.lexists(path), path)
         self.assertTrue(os.path.isdir(folder))
@@ -439,19 +439,64 @@ class LostRecord(PinnedBase):
         for target in (edited, other):
             write(os.path.join(target, "SKILL.md"), "# mine\n")
         os.makedirs(self.agents)
-        os.symlink(other, os.path.join(self.agents, "pa"))      # a pinned name, outside the cache
-        os.symlink(edited, os.path.join(self.agents, "work"))   # my edited copy
-        os.symlink(folder, os.path.join(self.agents, "alias"))  # another name for a cached skill
+        os.symlink(other, os.path.join(self.agents, "pa"))
+        os.symlink(edited, os.path.join(self.agents, "work"))
+        os.symlink(folder, os.path.join(self.agents, "alias"))
         r = self.run_ok(*self.TOOLS)
         self.assertIn("collision", r.stdout)
         for name, target in (("pa", other), ("work", edited), ("alias", folder)):
             self.assertEqual(os.readlink(os.path.join(self.agents, name)), target)
             self.assertNotIn(os.path.join(self.agents, name), self.owned())
 
+    def test_a_relative_link_in_a_linked_skills_folder_is_read_as_the_system_reads_it(self):
+        self.installed()
+        del self.pins["pa"]
+        self.write_lock()
+        moved = os.path.join(self.tmp, "dotfiles", "deep", "skills")
+        shutil.move(self.claude, moved)
+        os.symlink(moved, self.claude)
+        mine = os.path.join(self.claude, "pa")
+        os.remove(mine)
+        os.symlink(os.path.join("..", "..", ".agents", "skills", "pa"), mine)
+        self.assertEqual(self.real(mine), self.real(self.tmp, "dotfiles", ".agents", "skills", "pa"))
+        self.run_ok(*self.TOOLS)
+        self.assertTrue(os.path.islink(mine))
+        self.assertFalse(os.path.lexists(os.path.join(self.agents, "pa")))
+
+    def alias_claude_to_shared(self):
+        folder = self.pin("pa", "v1")
+        self.run_ok("--tools", "claude")
+        self.lose_record()
+        shutil.rmtree(self.claude)
+        os.symlink(self.agents, self.claude)
+        return folder
+
+    def test_a_changed_pin_never_links_a_skill_to_itself_when_two_folders_are_one(self):
+        old = self.alias_claude_to_shared()
+        self.pin("pa", "v2")
+        self.assertIn("collision", self.run_ok("--tools", "claude").stdout)
+        self.assertEqual(self.real(self.agents, "pa"), self.real(old))
+
+    def test_a_removed_pin_is_unlinked_once_when_two_folders_are_one(self):
+        self.alias_claude_to_shared()
+        del self.pins["pa"]
+        self.write_lock()
+        self.run_ok("--tools", "claude")
+        self.assertFalse(os.path.lexists(os.path.join(self.agents, "pa")))
+        self.assertNotIn("pa", {os.path.basename(p) for p in self.owned()})
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs a folder this user cannot list")
+    def test_an_agy_run_works_when_the_claude_folder_cannot_be_listed(self):
+        self.installed()
+        os.chmod(self.claude, 0)
+        self.addCleanup(os.chmod, self.claude, 0o755)
+        self.run_ok("--tools", "agy")
+        self.assertIn(os.path.join(self.agy, "pa"), self.owned())
+
     def test_a_junction_target_with_the_long_path_prefix_is_recognised(self):
         self.installed()
         shared, real = os.path.join(self.agents, "pa"), os.readlink
-        with mock.patch.object(nousfx_skills, "_readlink", lambda p: "\\\\?\\" + real(p)):
+        with mock.patch.object(nousfx_skills, "_readlink", lambda p: "\\\\?\\" + real(p).removeprefix("\\\\?\\")):
             self.assertIn(shared, nousfx_skills.cache_links(self.state, [self.agents], {}, set()))
 
 

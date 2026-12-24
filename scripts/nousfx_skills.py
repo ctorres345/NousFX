@@ -158,34 +158,41 @@ def old_backups(dot_claude):
     return sorted(found)
 
 
-def _points_to(path):
-    """(real folder, last name) of what the link `path` names, whether or not it exists."""
+def _link_target(path):
+    """(real folder, last name); the target need not exist."""
     target = _readlink(path) or ""
     if target.startswith("\\\\?\\"):  # Windows can return a junction target in this form
-        target = target[4:]
-    target = os.path.normpath(os.path.join(os.path.dirname(path), target))
-    return os.path.realpath(os.path.dirname(target)), os.path.basename(target)
+        target = "\\\\" + target[8:] if target.startswith("\\\\?\\UNC\\") else target[4:]
+    folder, name = os.path.split(os.path.join(os.path.dirname(path), target.rstrip("/\\")))
+    return os.path.realpath(folder), name
 
 
 def cache_links(state, roots, manifest, pinned):
     """path -> target of the links that are missing from the manifest but can only be sync's (NFX-351): a link
     to <state>/outside-skills/<its own name>-<sha>, and a link to such a link in roots[0], the shared folder.
-    When the shared link is gone, a link to it counts only for a name in `pinned`."""
+    When the shared link is gone, a link to it counts only for a name in `pinned`. A folder that cannot be listed
+    is skipped, and so is one that is a link to a folder already searched: its entries are the same links."""
     cache = os.path.realpath(os.path.join(state, "outside-skills"))
     shared_root = os.path.realpath(roots[0])
 
     def into_cache(path):
-        folder, base = _points_to(path)
+        folder, base = _link_target(path)
         name = re.escape(os.path.basename(path))
         return _is_link(path) and folder == cache and bool(re.fullmatch(name + "-[0-9a-f]{12}", base))
 
-    found = {}
+    found, searched = {}, set()
     for root in roots:
-        for name in sorted(os.listdir(root) if os.path.isdir(root) else []):
+        real_root = os.path.realpath(root)
+        try:
+            names = [] if real_root in searched else sorted(os.listdir(root))
+        except OSError:
+            names = []
+        searched.add(real_root)
+        for name in names:
             path, shared = os.path.join(root, name), os.path.join(roots[0], name)
             if path in manifest or not _is_link(path):
                 continue
-            via_shared = root != roots[0] and _points_to(path) == (shared_root, name) and (
+            via_shared = root != roots[0] and _link_target(path) == (shared_root, name) and (
                 into_cache(shared) or (name in pinned and not os.path.lexists(shared)))
             if into_cache(path) or via_shared:
                 found[path] = _readlink(path)
@@ -204,8 +211,8 @@ def plan(repo, home, state, yes_replace=(), clean_backups=False, extra_roots=(),
     basename is the name, so the manifest cleanup below treats it as that skill's. identical(name, path): true when
     what is at `path` holds exactly the pinned files, so it may be replaced without --yes-replace (it is
     still backed up). keep: names whose links stay as they are (a skill that failed to fetch). adopt: names
-    whose unrecorded links to the same place are relinked and recorded, so sync removes them with the skill. repair_roots: skill folders
-    searched for lost cache links even when this run does not link into them (see cache_links)."""
+    whose unrecorded links to the same place are relinked and recorded, so sync removes them with the skill.
+    repair_roots: more skill folders to search for lost cache links, also when this run links nothing there."""
     manifest = _load(state)
     p = Plan(clean_backups)
     want = {**sources(repo), **(extra_sources or {})}
@@ -213,7 +220,7 @@ def plan(repo, home, state, yes_replace=(), clean_backups=False, extra_roots=(),
     claude_dir = os.path.join(home, ".claude", "skills")
     lost = cache_links(state, list(dict.fromkeys((agents, claude_dir, *extra_roots, *repair_roots))), manifest,
                        {*(extra_sources or {}), *keep})
-    manifest.update(lost)  # from here on they follow the rules of any recorded link
+    manifest.update(lost)
     p.manifest = dict(manifest)
     for name, src in want.items():
         steps, blocked = [], False
@@ -289,7 +296,7 @@ def apply(p, root, win, state):
         for a in p.actions:
             op, path = a["op"], a["path"]
             entry = {"op": op, "path": path}
-            if op == "record":  # already in p.manifest; the link itself does not change
+            if op == "record":
                 continue
             if op == "forget":
                 links.pop(path, None)
