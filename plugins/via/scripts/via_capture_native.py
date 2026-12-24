@@ -6,7 +6,8 @@ Usage: via_capture_native.py detect  --project DIR
 
 detect prints {"platforms": [...], "roots": {platform: folder}} (folders relative to the project). Flutter is a
 pubspec.yaml with a top-level `flutter:` key. Compose is a Gradle build file that mentions `androidx.compose` or
-`composeApp`, in a folder or in one of its modules. The project folder is looked at first, then each folder directly
+`composeApp`, in a folder or in one of its modules, or one that applies the project's own convention plugin (from
+`buildSrc` or an `includeBuild` folder) which turns Compose on. The project folder is looked at first, then each folder directly
 under it (hidden and build folders are skipped). A project with both is reported per platform.
 
 capture takes the screens from the app's own previews (a public function marked @Preview, with no parameters).
@@ -17,7 +18,7 @@ has a right-to-left translation (ar, he, fa, ur), right to left. Every other sta
 Stdout is JSON: {"platforms": [...], "screenshots": [...], "coverage": [...]}. A shot has the run record's fields plus
 platform, state, font_scale, direction and source ("preview" or "device"), and "redacted": false: native capture has no mask,
 so Claude must look at each shot and set its `review` before anything leaves the run folder. A coverage entry says
-what was captured and, for what was not, why.
+what was captured and, for what was not, why. A platform with no shot at all adds a line to a "warnings" list.
 Flutter: $VIA_FLUTTER if set, else `flutter` on PATH.
 Compose: $VIA_GRADLEW if set, else the project's `gradlew`; an Android SDK (ANDROID_HOME, local.properties or the usual
 folder). A preview must be public or internal and at the top of its file. Roborazzi and Robolectric come in through a Gradle
@@ -91,6 +92,133 @@ def is_compose(folder):
     return any(COMPOSE_RE.search(read(path)) for path in files)
 
 
+def is_compose_by_convention(folder):
+    """A Gradle build where a module turns Compose on through a convention plugin of the project or a version catalog alias."""
+    if not any(os.path.isfile(os.path.join(folder, name)) for name in GRADLE_FILES):
+        return False
+    catalog = plugin_catalog(folder)
+    compose = convention_plugins(convention_sources(folder, catalog), CONVENTION_COMPOSE_RE)
+    return any(CONVENTION_COMPOSE_RE.search(PLUGIN_BLOCK_RE.sub("", plugin_code(text, catalog))) or applies(text, compose, catalog)
+               for module, text in module_build_files(folder) if not inside_other_build(module, folder))
+
+
+def inside_other_build(folder, root):
+    """Whether a folder between this one and the root has its own settings file: that Gradle build is its own candidate."""
+    while folder != root:
+        if any(os.path.isfile(os.path.join(folder, name)) for name in ("settings.gradle", "settings.gradle.kts")):
+            return True
+        folder = os.path.dirname(folder)
+    return False
+
+
+CONVENTION_COMPOSE_RE = re.compile(r"[\"']androidx\.compose[\w.]*:|[\"']org\.jetbrains\.(?:kotlin\.plugin\.)?compose[\"']"
+                                   r"|\bkotlin\(\s*[\"']plugin\.compose[\"']|\bcompose\s*=?\s*true\b")
+CONVENTION_ANDROID_RE = re.compile(r"[\"']com\.android\.(?:application|library)[\"']")  # quoted: an import of com.android.* applies nothing
+INCLUDE_BUILD_RE = re.compile(r"\bincludeBuild\s*\(?\s*[\"']([^\"']+)[\"']")
+PLUGIN_BLOCK_RE = re.compile(r"(?:\b\w+\s*\([^()]*\)\s*)?\{[^{}]*\bimplementationClass\b[^{}]*\}")
+PLUGIN_FIELD_RE = r"\b%s\s*(?:=|\.set\()?\s*[\"']([^\"']+)[\"']"
+CATALOG_PLUGIN_RE = re.compile(r"^\s*([\w-]+)\s*=\s*(?:\{[^}\n]*?\bid\s*=\s*)?[\"']([^\"':]+)", re.MULTILINE)
+ACCESSOR_RE = re.compile(r"\b\w+\.plugins\.([\w.]+)")
+FIND_PLUGIN_RE = re.compile(r"\bfindPlugin\(\s*[\"']([^\"']+)[\"']\s*\)")
+DECLARATION_RE = re.compile(r"^(?=(?:\w+\s+)*(?:fun|class)\b)", re.MULTILINE)
+CLASS_NAME_RE = re.compile(r"(?:\w+\s+)*?class\s+(\w+)")
+FUNCTION_NAME_RE = re.compile(r"(?:\w+\s+)*?fun\s+(?:<[^>]*>\s*)?(?:[\w.<>*?]+\.)?(\w+)\s*\(")
+PLUGIN_QUERY_RE = re.compile(r"\b(?:hasPlugin|withPlugin|withId)\s*\(\s*[\"'][^\"']*[\"']")  # reacts to a plugin, applies none
+
+
+def plugin_catalog(root):
+    """{alias with dots: plugin id} from the [plugins] table of the project's version catalog."""
+    table = re.search(r"^\[plugins\](.*?)(?=^\[|\Z)", read(os.path.join(root, "gradle", "libs.versions.toml")), re.MULTILINE | re.DOTALL)
+    return {re.sub("[-_]", ".", alias): plugin for alias, plugin in CATALOG_PLUGIN_RE.findall(table[1] if table else "")}
+
+
+def plugin_code(text, catalog):
+    """Gradle or Kotlin code with each version catalog plugin written as its quoted id. Left out: comment lines, `apply false`
+    lines and queries such as hasPlugin("id"), which name a plugin but apply none."""
+    def accessor(match):
+        parts = match[1].split(".")
+        for end in range(len(parts), 0, -1):
+            plugin = catalog.get(".".join(parts[:end]))
+            if plugin:
+                return '"%s"%s' % (plugin, "".join("." + part for part in parts[end:]))
+        return match[0]
+
+    lines = [line for line in text.splitlines()
+             if not line.lstrip().startswith(("//", "*", "/*")) and "apply false" not in line]
+    code = PLUGIN_QUERY_RE.sub("", ACCESSOR_RE.sub(accessor, "\n".join(lines)))
+    return FIND_PLUGIN_RE.sub(lambda m: '"%s"' % catalog.get(re.sub("[-_]", ".", m[1]), ""), code)
+
+
+def module_build_files(root):
+    """(module folder, build file text) in the root folder and up to two folders below it."""
+    for folder, dirs, _ in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP)
+        if folder != root and os.path.relpath(folder, root).count(os.sep) >= 1:
+            dirs[:] = []
+        for name in ("build.gradle", "build.gradle.kts"):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                yield folder, read(path)
+
+
+def convention_sources(root, catalog):
+    """{plugin id: code} of the plugins the project builds itself, in buildSrc or an includeBuild folder."""
+    settings = "\n".join(plugin_code(read(os.path.join(root, name)), catalog) for name in ("settings.gradle", "settings.gradle.kts"))
+    sources = {}
+    for rel in ["buildSrc", *INCLUDE_BUILD_RE.findall(settings)]:
+        classes, helpers, registered = {}, {}, []
+        for folder, dirs, names in os.walk(os.path.join(root, rel)):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP)
+            for name in names:
+                if not name.endswith((".gradle", ".kts", ".kt", ".java", ".groovy")):
+                    continue
+                code = plugin_code(read(os.path.join(folder, name)), catalog)
+                if name in GRADLE_FILES:
+                    for block in PLUGIN_BLOCK_RE.findall(code):
+                        found = [re.search(PLUGIN_FIELD_RE % field, block) for field in ("id", "implementationClass")]
+                        if all(found):
+                            registered.append((found[0][1], found[1][1].rsplit(".", 1)[-1]))
+                elif name.endswith((".gradle", ".gradle.kts")):  # a precompiled script plugin: its package and file name are its id
+                    package = re.search(r"^package\s+([\w.]+)", code, re.MULTILINE)
+                    script = re.sub(r"\.gradle(\.kts)?$", "", name)
+                    sources["%s.%s" % (package[1], script) if package else script] = code
+                else:
+                    for part in DECLARATION_RE.split(code):
+                        for names_re, declared in ((CLASS_NAME_RE, classes), (FUNCTION_NAME_RE, helpers)):
+                            found = names_re.match(part)
+                            if found:
+                                declared[found[1]] = declared.get(found[1], "") + part
+        sources.update({plugin: with_helpers(classes[name], helpers) for plugin, name in registered if name in classes})
+    return sources
+
+
+def with_helpers(code, helpers):
+    """The code plus every helper function of the build it calls, directly or through another helper."""
+    todo, called = [code], set()
+    while todo:
+        for name in re.findall(r"\b(\w+)\s*\(", todo.pop()):
+            if name in helpers and name not in called:
+                called.add(name)
+                todo.append(helpers[name])
+    return "\n".join([code, *(helpers[name] for name in sorted(called))])
+
+
+def convention_plugins(sources, pattern):
+    """The ids of the convention plugins whose code matches `pattern`, itself or through another one it applies."""
+    ids = {plugin for plugin, code in sources.items() if pattern.search(code)}
+    while True:
+        more = {plugin for plugin, code in sources.items() if plugin not in ids and applies(code, ids)}
+        if not more:
+            return ids
+        ids |= more
+
+
+def applies(text, ids, catalog=None):
+    """Whether build code applies one of these plugins. A block that registers a plugin names its id but applies nothing."""
+    code = PLUGIN_BLOCK_RE.sub("", plugin_code(text, catalog or {}))
+    return any(plugin in ids for plugin in re.findall(r"[\"'`]([\w.-]+)[\"'`]", code))
+
+
 def candidate_folders(project):
     yield "."
     for name in sorted(os.listdir(project)):
@@ -107,6 +235,10 @@ def detect(project):
             roots["flutter"] = rel
         if "compose" not in roots and is_compose(folder):
             roots["compose"] = rel
+    if "compose" not in roots:
+        found = next((rel for rel in candidate_folders(project) if is_compose_by_convention(os.path.normpath(os.path.join(project, rel)))), None)
+        if found:
+            roots["compose"] = found
     return {"platforms": sorted(roots), "roots": dict(sorted(roots.items()))}
 
 
@@ -439,7 +571,10 @@ KOTLIN_PREVIEW_RE = re.compile(r"@Preview\b(?!\w)")
 KOTLIN_AFTER_RE = re.compile(r"\s*(?:@[\w.]+(?:\([^)]*\))?\s*)*((?:\w+\s+)*)fun\s+(?:<[^>]*>\s*)?(\w+)\s*\(([^)]*)\)")
 
 INIT_SCRIPT = """// Generated by Via (via_capture_native.py). Adds Roborazzi and Robolectric to a screenshot run without editing a build file.
+// Only the modules with shots: a module without Compose has no Compose BOM to give the test libraries a version.
+def shotModules = [%(modules)s]
 allprojects {
+    if (!(path in shotModules)) return
     def setup = { project ->
         ["io.github.takahirom.roborazzi:roborazzi:%(rr)s", "io.github.takahirom.roborazzi:roborazzi-compose:%(rr)s",
          "io.github.takahirom.roborazzi:roborazzi-junit-rule:%(rr)s", "org.robolectric:robolectric:%(rl)s",
@@ -527,26 +662,14 @@ class ZzViaShotsTest {
 ANDROID_PLUGIN_RE = re.compile(r"com\.android|plugins\.android(?![a-z])|androidApplication|androidLibrary|androidTarget")
 
 
-def has_android_plugin(build_text):
-    """An Android plugin the module applies: comments and `apply false` lines (a root build file declaring it) don't count."""
-    return any(ANDROID_PLUGIN_RE.search(line) for line in build_text.splitlines()
-               if not line.lstrip().startswith(("//", "*", "/*")) and "apply false" not in line)
-
-
 def compose_modules(root):
-    """Android modules (their build file mentions com.android) in the root folder or up to two folders below it."""
-    found = []
-    for folder, dirs, _ in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP)
-        depth = 0 if folder == root else os.path.relpath(folder, root).count(os.sep) + 1
-        if depth > 2:
-            dirs[:] = []
-            continue
-        for name in ("build.gradle", "build.gradle.kts"):
-            if has_android_plugin(read(os.path.join(folder, name))):
-                found.append(os.path.relpath(folder, root))
-                break
-    return found
+    """Android modules in the root folder or up to two folders below it: their build file applies an Android plugin, or
+    a convention plugin of the project that does."""
+    catalog = plugin_catalog(root)
+    convention = convention_plugins(convention_sources(root, catalog), CONVENTION_ANDROID_RE)
+    found = [os.path.relpath(folder, root) for folder, text in module_build_files(root)
+             if ANDROID_PLUGIN_RE.search(PLUGIN_BLOCK_RE.sub("", plugin_code(text, {}))) or applies(text, convention, catalog)]
+    return list(dict.fromkeys(found))
 
 
 def compose_previews(module):
@@ -660,21 +783,22 @@ def capture_compose(project, rel_root, stage, run_dir):
     for test_file in tests:
         if os.path.lexists(test_file):
             die("%s already exists. Delete it and run again. Nothing was written." % os.path.relpath(test_file, project))
+    projects = [":" + ":".join(p for p in os.path.relpath(module, root).split(os.sep) if p != ".") for module, _, _ in jobs]
     init = os.path.join(stage, "via-roborazzi.init.gradle")
     with open(init, "w", encoding="utf-8") as f:
         f.write(INIT_SCRIPT % {"rr": os.environ.get("VIA_ROBORAZZI") or ROBORAZZI,
-                               "rl": os.environ.get("VIA_ROBOLECTRIC") or ROBOLECTRIC})
+                               "rl": os.environ.get("VIA_ROBOLECTRIC") or ROBOLECTRIC,
+                               "modules": ", ".join("'%s'" % p.replace("\\", "\\\\").replace("'", "\\'") for p in projects)})
     cmd = [gradlew, "--console=plain", "--init-script", init]
     touched = Touched()
     try:
-        for (module, previews, module_plan), test_file in zip(jobs, tests):
+        for (module, previews, module_plan), gradle_path, test_file in zip(jobs, projects, tests):
             wanted = {e["ref"] for e in module_plan}
             branches = "\n".join('        "%s" -> %s()' % (p["ref"], p["ref"]) for p in previews if p["ref"] in wanted)
             code = (KOTLIN_TEST.replace("__PLAN__", json.dumps(module_plan)).replace("__STAGE__", kotlin_string(stage))
                     .replace("__BRANCHES__", branches))
             touched.write(test_file, code)
-            task = ":".join(["", *[p for p in os.path.relpath(module, root).split(os.sep) if p != "."], "testDebugUnitTest"])
-            cmd += [task, "--tests", TEST_CLASS]
+            cmd += [gradle_path.rstrip(":") + ":testDebugUnitTest", "--tests", TEST_CLASS]
         env = {**os.environ, **({"ANDROID_HOME": sdk} if sdk else {})}
         run_tool(cmd, root, env, "gradle", GRADLE_TIMEOUT)
     finally:
@@ -849,6 +973,9 @@ def app_ids(platform, root):
     for folder in folders:
         for name in ("build.gradle", "build.gradle.kts"):
             found.update(APP_ID_RE.findall(read(os.path.join(folder, name))))
+    if platform == "compose":
+        for code in convention_sources(root, {}).values():
+            found.update(APP_ID_RE.findall(code))
     return found
 
 
@@ -1017,6 +1144,9 @@ def main():
                                            str(route), route.code)
                 except RouteFailed as problem:
                     die(str(problem), problem.code)
+            if not got[0]:
+                warnings.append("Via found a %s project but took no screenshot, so this is not a design check. "
+                                "`coverage` says why." % name.capitalize())
             shots += got[0]
             coverage += got[1]
             warnings += got[2]

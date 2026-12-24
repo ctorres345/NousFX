@@ -6,6 +6,7 @@ stand in for the real tools. The tests check what a caller sees: exit codes, std
 """
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -66,6 +67,95 @@ class DetectTest(Base):
         write(self.p("settings.gradle.kts"), 'include(":app")\n')
         write(self.p("app", "build.gradle.kts"), 'dependencies { implementation("androidx.appcompat:appcompat") }\n')
         self.assertEqual(self.detect()["platforms"], [])
+
+    def convention_project(self, body='pluginManager.apply("org.jetbrains.kotlin.plugin.compose")',
+                           applied="alias(libs.plugins.demo.android.library.compose)", plugin_id='"demo.android.library.compose"',
+                           file="ComposePlugin.kt"):
+        """A project whose module applies a plugin from build-logic."""
+        write(self.p("settings.gradle.kts"),
+              'pluginManagement {\n    includeBuild("build-logic")\n}\ninclude(":feature:home")\n')
+        write(self.p("gradle", "libs.versions.toml"),
+              '[versions]\nagp = "9.0"\n[plugins]\nandroid-library = { id = "com.android.library", version.ref = "agp" }\n'
+              'kotlin-compose = "org.jetbrains.kotlin.plugin.compose:2.3.0"\n'
+              'demo-android-library-compose = { id = "demo.android.library.compose" }\n')
+        write(self.p("build-logic", "convention", "build.gradle.kts"),
+              'gradlePlugin { plugins { register("compose") {\n    id = %s\n'
+              '    implementationClass = "ComposePlugin"\n} } }\n' % plugin_id)
+        write(self.p("build-logic", "convention", "src", "main", "kotlin", file),
+              "class ComposePlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        %s\n    }\n}\n" % body)
+        write(self.p("feature", "home", "build.gradle.kts"), "plugins {\n    %s\n}\n" % applied)
+
+    def test_compose_from_a_convention_plugin_is_found(self):
+        catalog_id = "libs.plugins.demo.android.library.compose.get().pluginId"
+        for name, project in {
+            "alias": {},
+            "quoted id": {"applied": 'id("demo.android.library.compose")'},
+            "id from the catalog": {"applied": "id(%s)" % catalog_id},
+            "registered with the catalog's id": {"plugin_id": catalog_id},
+            "class in a file with another name": {"file": "Plugins.kt"},
+            "compose build feature": {"body": "buildFeatures.compose = true"},
+            "helper in another file": {"body": "configureCompose()"},
+            "compose dependency": {"body": 'dependencies.add("implementation", "androidx.compose.material3:material3")'},
+            "compose plugin from the catalog": {"body": 'apply(libs.findPlugin("kotlin-compose").get().get().pluginId)'},
+        }.items():
+            with self.subTest(name):
+                shutil.rmtree(self.p("build-logic"), ignore_errors=True)
+                write(self.p("build-logic", "convention", "src", "main", "kotlin", "Helpers.kt"),
+                      "internal fun Project.configureCompose() {\n    enable(this)\n}\n\n"
+                      "private fun enable(target: Project) {\n    target.android.buildFeatures.compose = true\n}\n")
+                self.convention_project(**project)
+                self.assertEqual(self.detect(), {"platforms": ["compose"], "roots": {"compose": "."}})
+
+    def test_a_convention_plugin_that_does_not_turn_compose_on_is_not_compose(self):
+        for body in ('pluginManager.apply("com.android.library")',
+                     'if (pluginManager.hasPlugin("org.jetbrains.kotlin.plugin.compose")) check()',
+                     'pluginManager.withPlugin("org.jetbrains.kotlin.plugin.compose") { check() }',
+                     'require(!it.group.startsWith("androidx.compose"))'):
+            with self.subTest(body):
+                write(self.p("build-logic", "convention", "src", "main", "kotlin", "Unused.kt"),
+                      "fun Project.nobodyCallsThis() {\n    buildFeatures.compose = true\n}\n")
+                self.convention_project(body)
+                self.assertEqual(self.detect()["platforms"], [])
+
+    def test_a_compose_convention_plugin_no_module_applies_is_not_compose(self):
+        for applied in ('id("java-library")', "// alias(libs.plugins.demo.android.library.compose)",
+                        "alias(libs.plugins.demo.android.library.compose) apply false"):
+            with self.subTest(applied):
+                self.convention_project(applied=applied)
+                self.assertEqual(self.detect()["platforms"], [])
+
+    def test_a_gradle_project_in_a_subfolder_keeps_that_folder_as_its_root(self):
+        write(self.p("android", "settings.gradle.kts"), 'include(":app")\n')
+        for code in ("android { buildFeatures { compose = true } }\n",
+                     'dependencies { implementation("androidx.compose.material3:material3") }\n'):
+            write(self.p("android", "app", "build.gradle.kts"), code)
+            for root_build in (False, True):
+                with self.subTest(code, root_build=root_build):
+                    if root_build:
+                        write(self.p("build.gradle.kts"), 'plugins { id("java") }\n')
+                    self.assertEqual(self.detect(), {"platforms": ["compose"], "roots": {"compose": "android"}})
+            os.remove(self.p("build.gradle.kts"))
+
+    def test_compose_from_a_groovy_convention_plugin_is_found(self):
+        write(self.p("settings.gradle"), "includeBuild 'build-logic'\ninclude ':app'\n")
+        write(self.p("build-logic", "build.gradle"),
+              "gradlePlugin { plugins { compose {\n    id 'demo.compose'\n    implementationClass 'demo.ComposePlugin'\n} } }\n")
+        write(self.p("build-logic", "src", "main", "groovy", "demo", "ComposePlugin.groovy"),
+              "class ComposePlugin implements Plugin<Project> {\n    void apply(Project p) { p.android.buildFeatures.compose true }\n}\n")
+        write(self.p("app", "build.gradle"), "plugins { id 'demo.compose' }\n")
+        self.assertEqual(self.detect()["platforms"], ["compose"])
+
+    def test_the_compose_plugin_applied_by_a_nested_module_from_the_catalog_is_found(self):
+        self.convention_project("check()", applied="alias(libs.plugins.kotlin.compose)")
+        self.assertEqual(self.detect()["platforms"], ["compose"])
+
+    def test_compose_from_a_script_plugin_in_build_src_is_found(self):
+        write(self.p("settings.gradle.kts"), 'include(":app")\n')
+        write(self.p("app", "build.gradle.kts"), 'plugins { id("demo.compose") }\n')
+        for code in ("android { buildFeatures { compose = true } }\n", 'plugins { kotlin("plugin.compose") }\n'):
+            with self.subTest(code):
+                write(self.p("buildSrc", "src", "main", "kotlin", "demo.compose.gradle.kts"), code)
+                self.assertEqual(self.detect()["platforms"], ["compose"])
 
     def test_a_project_with_both_is_reported_per_platform_with_its_folder(self):
         write(self.p("mobile", "pubspec.yaml"), "name: m\nflutter:\n")
@@ -295,7 +385,7 @@ init = sys.argv[sys.argv.index("--init-script") + 1] if "--init-script" in sys.a
 if log:
     with open(log, "a") as f:
         f.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "test_files": tests,
-                            "init_exists": bool(init and os.path.isfile(init)),
+                            "init_exists": bool(init and os.path.isfile(init)), "init": open(init).read() if init else "",
                             "android_home": os.environ.get("ANDROID_HOME")}) + "\\n")
 if os.environ.get("VIA_FAKE_HANG"):
     import time
@@ -661,6 +751,56 @@ class FallbackBase:
     def device(self):
         with open(self.adb_state) as f:
             return json.load(f)
+
+
+class ComposeConventionPluginTest(FallbackBase, ComposeBase):
+    """The Android plugin comes from a convention plugin that another convention plugin applies (HEM-20)."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.p("settings.gradle.kts"),
+              'pluginManagement { includeBuild("build-logic") }\ninclude(":feature:home", ":tool")\n')
+        write(self.p("build-logic", "build.gradle.kts"),
+              'gradlePlugin { plugins {\n'
+              'register("library") { id = "demo.library"; implementationClass = "dev.demo.LibraryPlugin" }\n'
+              'register("compose") { id = "demo.compose"; implementationClass = "dev.demo.ComposePlugin" }\n'
+              'register("shots") { id = "demo.shots"; implementationClass = "dev.demo.ShotsPlugin" }\n} }\n')
+        for name, code in (("LibraryPlugin", 'pluginManager.apply(libs.findPlugin("android-library").get().get().pluginId)'),
+                           ("ComposePlugin", 'pluginManager.apply("demo.library")\nbuildFeatures.compose = true\nnamespace = "dev.demo"'),
+                           ("ShotsPlugin", 'pluginManager.withPlugin("com.android.library") { }')):
+            write(self.p("build-logic", "src", "main", "kotlin", "dev", "demo", name + ".kt"),
+                  "import com.android.build.api.dsl.LibraryExtension\n\nclass %s : Plugin<Project> {\n    fun apply() {\n%s\n    }\n}\n" % (name, code))
+        write(self.p("gradle", "libs.versions.toml"), '[plugins]\nandroid-library = { id = "com.android.library" }\n')
+        shutil.rmtree(self.p("app"))
+        write(self.p("feature", "home", "build.gradle.kts"), 'plugins { id("demo.compose") }\n')
+        write(self.p("feature", "home", "src", "main", "kotlin", "dev", "demo", "Home.kt"), HOME_KT)
+        write(self.p("tool", "build.gradle.kts"), 'plugins { id("demo.shots") }\n')
+        write(self.p("tool", "src", "main", "kotlin", "dev", "demo", "Tool.kt"), HOME_KT.replace("Home", "Tool"))
+
+    def test_only_the_module_that_gets_the_android_plugin_is_captured(self):
+        r = self.capture()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({s["screen"] for s in json.loads(r.stdout)["screenshots"]}, {"home"})
+        (call,) = self.calls()
+        self.assertIn(":feature:home:testDebugUnitTest", call["args"])
+
+    def test_the_screenshot_libraries_go_only_into_the_module_with_shots(self):
+        write(self.p("core", "data", "build.gradle.kts"), 'plugins { id("demo.library") }\n')
+        self.capture()
+        (call,) = self.calls()
+        self.assertIn("def shotModules = [':feature:home']\n", call["init"])
+
+    def test_a_project_with_no_usable_preview_says_that_nothing_was_checked(self):
+        write(self.p("feature", "home", "src", "main", "kotlin", "dev", "demo", "Home.kt"), HOME_KT.replace("fun ", "private fun "))
+        out = json.loads(self.capture().stdout)
+        self.assertEqual(out["screenshots"], [])
+        self.assertIn("took no screenshot", " ".join(out["warnings"]))
+        self.assertTrue(all("private" in c["reason"] for c in out["coverage"]), out["coverage"])
+
+    def test_the_device_fallback_knows_the_package_from_the_convention_plugin(self):
+        r = self.capture(env=self.start_adb())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({s["source"] for s in json.loads(r.stdout)["screenshots"]}, {"device"})
 
 
 class ComposeFallbackTest(FallbackBase, ComposeBase):

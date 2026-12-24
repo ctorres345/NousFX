@@ -43,6 +43,7 @@ Pages that need a login or real data: do not capture real accounts. Say what was
 `via_capture_native.py detect --project <dir>` prints the platforms and their folders.
 - Flutter: a `pubspec.yaml` with a top-level `flutter:` key.
 - Compose: a Gradle build file that mentions `androidx.compose` or `composeApp`, in the project folder, in a module, or in a folder directly under the project.
+  A module that gets Compose or its Android plugin from the project's own convention plugin (in `buildSrc` or an `includeBuild` folder) counts too, by the plugin's id or its version catalog alias.
 - A project with both is reviewed per platform. Compose Multiplatform with no Android module is reported as unsupported in `coverage`; say so.
 
 ### Screens and states
