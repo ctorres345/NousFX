@@ -33,7 +33,9 @@
 - [ ] No secrets or credentials in the diff
 
 ## Review
-<!-- Replace the two placeholder lines below with the output of `review-gate.py attest` (commit everything first).
+<!-- Replace the placeholder lines below with every line `review-gate.py attest` prints (commit everything first),
+     including `Review-Carried:` after a carry-over and `Via-Check:` on a UI diff.
      The gate blocks `gh pr create` without a valid Review-Gate line for HEAD's tree. Keep each line at the start of its own line. -->
 <Review-Gate line from review-gate.py attest>
 <Review-Tier line from review-gate.py attest>
+<Review-Carried line from review-gate.py attest, if it prints one>

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the attest carry-over (NFX-302): a reviewed PR updated only by clean merges of its base branch attests
-without a new review. Run: python3 -B claude/hooks/test_review_gate_carry.py [Carry.test_name ...]
+without a new review. CiCarry covers CI's recheck of the carried line against the PR's real base (NFX-324).
+Run: python3 -B claude/hooks/test_review_gate_carry.py [Carry.test_name ...]
 
 Throwaway git repos under a temp dir; origin/main is a plain ref the tests move. Exit 0 ok, 2 refused.
 """
@@ -74,9 +75,12 @@ class Carry(CarryBase):
         reviewed = self.head_tree()
         self.advance_main()
         self.merge_main()
+        reviewed_commit = self.git_out("rev-parse", "HEAD^")
         r = self.attest()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "Review-Gate: " + self.head_tree())
+        self.assertEqual(r.stdout.strip().splitlines(), [
+            "Review-Gate: " + self.head_tree(),
+            f"Review-Carried: {self.head_tree()} reviewed: {reviewed_commit}"])
         self.assertIn("carried", r.stderr)
         m = self.marker()
         self.assertEqual(m["tree"], self.head_tree())
@@ -504,6 +508,162 @@ class ViaCarry(CarryBase):
         r = self.attest()
         self.assertEqual(r.returncode, 2)
         self.assertIn("/via check", r.stderr)
+
+
+WORKFLOW = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(GATE))), ".github", "workflows",
+                        "review-gate.yml")
+
+
+class CiCarry(CarryBase):
+    """NFX-324: `verify-carry` rechecks a `Review-Carried:` line in CI against the PR's current base."""
+
+    def verify(self, body, base="refs/remotes/origin/main", tree=None):
+        path = os.path.join(self.tmp, "pr-body.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("## Summary\n\n" + body + "\n")
+        return subprocess.run([sys.executable, "-B", GATE, "verify-carry", "--tree", tree or self.head_tree(),
+                               "--base", base, "--text-file", path], cwd=self.repo, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL)
+
+    def carried_body(self):
+        r = self.attest()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Review-Carried: " + self.head_tree(), r.stdout)
+        return r.stdout
+
+    def assert_passes(self, r):
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip().splitlines()[-1], "Carry check passed.")
+
+    def assert_fails(self, r, why):
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertNotIn("Carry check passed.", r.stdout)
+        self.assertIn(why, r.stderr)
+
+    def test_base_merges_pass(self):
+        self.mark("--findings", "0")
+        self.advance_main()
+        self.merge_main()
+        r = self.verify(self.carried_body())
+        self.assert_passes(r)
+        self.assertIn("1 merge(s) since, all from refs/remotes/origin/main", r.stdout)
+
+    def test_other_branch_merge_fails(self):
+        self.sh("git", "checkout", "-q", "--detach", "origin/main")
+        self.write("evil.txt", "unreviewed\n")
+        self.commit("other work")
+        self.sh("git", "update-ref", "refs/remotes/origin/release", "HEAD")
+        self.sh("git", "checkout", "-q", "cesar/DEM-1")
+        self.assertEqual(self.mark("--findings", "0", "--base", "release").returncode, 0)
+        self.sh("git", "merge", "-q", "--no-edit", "origin/release")
+        body = self.carried_body()
+        self.assert_fails(self.verify(body), "not on refs/remotes/origin/main, the PR's base")
+        self.assert_passes(self.verify(body, base="refs/remotes/origin/release"))
+
+    def test_uncarried_line_unchanged(self):
+        self.mark("--findings", "0")
+        r = self.attest()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Review-Carried", r.stdout)
+        v = self.verify(r.stdout)
+        self.assert_passes(v)
+        self.assertIn("No Review-Carried line", v.stdout)
+
+    def test_missing_reviewed_commit_fails_naming_fetch_depth(self):
+        r = self.verify(f"Review-Gate: {self.head_tree()}\nReview-Carried: {self.head_tree()} reviewed: {'b' * 40}")
+        self.assert_fails(r, "fetch-depth: 0")
+
+    def test_shallow_clone_fails_naming_fetch_depth(self):
+        self.mark("--findings", "0")
+        self.advance_main()
+        self.merge_main()
+        body = self.carried_body()
+        clone = os.path.join(self.tmp, "shallow")
+        self.sh("git", "branch", "main", "origin/main")
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--no-single-branch", "-b", "cesar/DEM-1",
+                        "file://" + self.repo, clone], check=True, capture_output=True)
+        self.repo, repo = clone, self.repo
+        try:
+            r = self.verify(body, tree=self.git_out("rev-parse", "HEAD^{tree}"))
+            self.assert_fails(r, "fetch-depth: 0")
+            self.assertIn("the reviewed commit", r.stderr)
+        finally:
+            self.repo = repo
+
+    def test_missing_base_fails(self):
+        self.mark("--findings", "0")
+        self.advance_main()
+        self.merge_main()
+        self.assert_fails(self.verify(self.carried_body(), base="refs/remotes/origin/gone"), "is not in this clone")
+
+    def test_own_commit_after_the_reviewed_one_fails(self):
+        reviewed = self.git_out("rev-parse", "HEAD")
+        self.write("f.txt", "a\nb\nc\nd\n")
+        self.commit("more work")
+        self.assert_fails(self.verify(f"Review-Carried: {self.head_tree()} reviewed: {reviewed}"), "is not a merge")
+
+    def test_reviewed_commit_off_the_first_parent_line_fails(self):
+        self.sh("git", "checkout", "-q", "--detach", "origin/main")
+        self.write("x.txt", "elsewhere\n")
+        self.commit("elsewhere")
+        stray = self.git_out("rev-parse", "HEAD")
+        self.sh("git", "checkout", "-q", "cesar/DEM-1")
+        self.assert_fails(self.verify(f"Review-Carried: {self.head_tree()} reviewed: {stray}"), "is not a merge")
+
+    def test_stale_line_for_an_older_tree_is_ignored(self):
+        self.mark("--findings", "0")
+        self.advance_main()
+        self.merge_main()
+        old = self.carried_body()
+        self.write("f.txt", "a\nb\nc\nd\n")
+        self.commit("more work")
+        self.mark("--findings", "0")
+        new = self.attest()
+        self.assertNotIn("Review-Carried", new.stdout)
+        r = self.verify(old + new.stdout)
+        self.assert_passes(r)
+        self.assertIn("No Review-Carried line", r.stdout)
+
+    def test_unreadable_line_fails(self):
+        self.assert_fails(self.verify(f"Review-Carried: {self.head_tree()}"), "cannot read")
+
+    def test_two_carries_keep_the_first_reviewed_commit(self):
+        self.mark("--findings", "0")
+        first = self.git_out("rev-parse", "HEAD")
+        self.advance_main()
+        self.merge_main()
+        self.carried_body()
+        self.advance_main("k.txt", "again\n")
+        self.merge_main()
+        body = self.carried_body()
+        self.assertIn(f"reviewed: {first}", body)
+        self.assertEqual(self.marker()["reviewed_head"], first)
+        r = self.verify(body)
+        self.assert_passes(r)
+        self.assertIn("2 merge(s) since", r.stdout)
+
+    def test_mark_carried_before_nfx324_prints_no_line(self):
+        self.mark("--findings", "0")
+        self.advance_main()
+        self.merge_main()
+        self.carried_body()
+        path = os.path.join(self.repo, ".git", "claude-review-ok")
+        m = self.marker()
+        del m["reviewed_head"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(m, f)
+        r = self.attest()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Review-Carried", r.stdout)
+        self.assertIn("records no reviewed commit", r.stderr)
+
+    def test_workflow_runs_verify_carry_before_the_pr_code(self):
+        with open(WORKFLOW, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('verify-carry --tree "$tree" --base "refs/remotes/origin/$BASE_REF"', text)
+        self.assertIn('[ "$carry_last" = "Carry check passed." ]', text)
+        self.assertLess(text.index("verify-carry --tree"), text.index("run-check --ref"))
+        self.assertIn("fetch-depth: 0", text)
 
 
 if __name__ == "__main__":
