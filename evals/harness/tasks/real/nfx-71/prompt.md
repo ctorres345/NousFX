@@ -17,3 +17,16 @@ Impact is low (GitHub refuses a PR with no commits, and the first commit changes
 * [ ] A test shows a marker recorded on another branch does not cover this one, including a new branch with no commits whose tree equals a marked tree
 * [ ] Normal flow (commit, mark, create) still passes, and old markers without a branch keep working or fail with a clear message (decide and test)
 * [ ] The gate's suites pass: `python3 -B claude/hooks/test_review_gate.py`, `test_review_gate_attest.py`, `test_review_gate_check.py`
+
+## Interface notes
+
+These come from the tests the work is scored with; where they say more than the text above, or differ from it, they win.
+
+Hidden tests check (blocked means exit 2):
+
+* The marker (`.git/claude-review-ok`, JSON) gets a `branch` key with the plain branch name, also when a tag has the same name.
+* `check` on another branch with the marked tree: blocked, stderr has `recorded on branch "<name>"`. `attest` there: exit 2, empty stdout, stderr has `another branch`.
+* An old marker with no `branch`: blocked, stderr has `has no branch`.
+* `--mark` on a detached HEAD: exit 2, stderr has `HEAD is detached`, and no marker is written. `check` on a detached HEAD: blocked, `HEAD is detached`.
+* When the marked branch was deleted, the message sends the agent to the review (`review-loop`) and does not suggest `same --mark`.
+* A `--skip` mark from another branch does not cover this one, and the pre-push hook blocks a push of another branch with the same tree.

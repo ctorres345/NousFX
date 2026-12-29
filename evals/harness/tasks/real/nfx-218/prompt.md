@@ -28,3 +28,9 @@ Out:
 * A stamp from another branch or an older tree is reused, so a failing suite gets an AC-Proof line. Match the tree, branch and command exactly, with the gate's signed-stamp check.
 * The check command in `.nousfx/project.toml` changes between the stamp and the proof. The command is part of the match.
 * Project copies (synced projects) load a gate without the stamp helper. Run the proof as before.
+
+## Interface notes
+
+These come from the tests the work is scored with; where they say more than the text above, or differ from it, they win.
+
+Hidden tests check `prove.py run`: a reused proof prints `proof N: reused check stamp <tree>` with at least the first 10 characters of the tree, the summary still says `2/2 proofs passed` and `attest` prints `AC-Proof: 2/2 manual:0`; the check stamp stays for `--mark`; the check command listed twice is reused twice; a later failing proof still fails (exit 2, no stamp). No reuse, and the proof runs, when: there is no stamp, the tree changed, the stamp is from another branch, the proof only resembles the command, the default branch's `[check]` command differs from the stamp's, the stamp is forged, or the installed gate (loaded from `$HOME/.claude/hooks`) has no `stamp_fields` or `valid_stamp`.

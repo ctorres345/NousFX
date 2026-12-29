@@ -54,9 +54,9 @@ The three tasks above passed 27 of 27 runs, so they cannot show that a change he
 
 **No answer in the copy.** The copy holds the files of `base` in one new commit, with no history, and its origin holds the same commit: no later commit, PR or test is reachable from it. Its `.nousfx/project.toml` keeps everything but `[check]`, which becomes the task's own suite so the gate can run it in time.
 
-**What the agent cannot read.** For a replayed task the run also hides, from the shell and the file tools: this clone (later commits, the merged code, the hidden tests in `tasks/real/`), the eval's logs and results, every other unpacked version, and the history parts of the version under test (`evals`, `CHANGELOG.md`, `changelog.d`). Each run's transcript moves to its log folder when the run ends, so the next run of the same task cannot read it. `GH_*` and `GITHUB_*` variables are dropped.
+**The answer in the harness is masked.** The harness under test is newer than every base, and these tickets changed the harness itself, so its installed hooks and skills would hold the merged code and tests. Before a replayed task's runs, the runner copies the version, puts every file that task's PR changed back as it was at the base, and syncs the eval home from that copy (`<state>/masked/<sha>-<task>`). So the harness each task runs with is the version under test minus that ticket's own change. Both versions in a comparison get the same mask, which holds only when both are newer than every task's merge: `run` refuses an older harness.
 
-**The answer in the harness.** The harness under test is newer than every base, so its installed hooks and skills (`~/.claude` in the run, and the unpacked version) can hold the merged code. Runs cannot hide them: the agent runs those scripts. Instead, a run whose transcript reads an installed copy of a file the PR changed (Read, Grep or Glob, or `cat`, `sed`, `grep` and the like in the shell) gets `read installed <file>` in its `note`. Look at those runs by hand before you trust a pass.
+**What the agent cannot read.** For a replayed task the run also hides, from the shell and the file tools: this clone (later commits, the merged code, the hidden tests in `tasks/real/`), the eval's logs and results, the unmasked versions, other tasks' masked copies, and the history parts of its own (`evals`, `CHANGELOG.md`, `changelog.d`). Each run's transcript moves to its log folder when the run ends, so the next run of the same task cannot read it. `GH_*` and `GITHUB_*` variables are dropped.
 
 **Selection rule.** Written before any scored run. A ticket is used when:
 
@@ -64,13 +64,16 @@ The three tasks above passed 27 of 27 runs, so they cannot show that a change he
 2. it needs no quota-limited service (agy, Gemini, a local model, an emulator);
 3. its merged PR shows at least two review rounds with a fix after round 1;
 4. the tests its PR added fail on `base` and pass on `merge` (`RealTicketAccept`), with no timeout;
-5. those tests check behaviour the ticket text names (exit codes, output the ticket quotes, command names), not wording or internal names it never gives;
+5. every string, name, key and exit code its added tests check is in the prompt: the ticket text, or an "Interface notes" section added from the tests. A test that needs exact wording nobody could write (a hash of a rewritten doc line) is taken out of the accept, and a ticket whose tests contradict its own text is dropped;
 6. its suite runs in under 5 minutes, so the acceptance cap holds.
 
-**Calibration.** 3 runs per task on today's `main`. A task stays only if it passes 1 or 2 of 3; a task at 0/3 or 3/3 is dropped and listed below with the reason. The set is usable when at least half of it (and at least 4 tasks) stays.
+Dropped by the rule: NFX-154 (its tests contradict the ticket's "added lines" rule and read an internal key). Taken out: NFX-218's `test_review_loop_split.py` (it pins the sha256 of the merged `record.md` line).
+
+**Calibration.** 5 runs per task on today's `main` (Cesar chose 5 over 3 on 2026-12-29: at about half passes, 3 runs cannot tell two versions apart). A task stays only if it passes 1 to 4 of 5; a task at 0/5 or 5/5 is dropped and listed below with the reason. The set is usable when at least half of it (and at least 4 tasks) stays.
 
 ```bash
-python3 -B scripts/harness_eval.py run --label calib --harness main --weekly-percent N --only nfx-120 ...
+python3 -B scripts/harness_eval.py run --label calib --harness main --weekly-percent N --runs 5 \
+  --only nfx-120 nfx-71 nfx-94 nfx-198 nfx-208 nfx-218 nfx-222
 ```
 
 Calibration week: the week of 2027-01-04 (Cesar left the pick to the thread on 2026-12-29; NFX-356 and NFX-357 have no week yet and come after this set).
@@ -90,9 +93,9 @@ Agent runs vary. Two runs of 3 per task count as **the same** when, for every ta
 3. median review rounds differ by at most 1;
 4. the higher median of tokens is at most 2 times the lower one.
 
-For the replayed tickets, also:
+For the replayed tickets, rule 1 is replaced: they are kept near half passes on purpose, so one task's passes swing by chance. Instead:
 
-5. the passes of all replayed tasks together differ by at most 15% of their runs (3 of 24 for 8 tasks), and never by less than 2.
+5. the passes of all replayed tasks together differ by at most 25% of their runs (8 of 35 for 7 tasks at 5 runs), and never by less than 2.
 
 `compare` lists only what goes beyond this. With 3 runs per task it catches big changes, not small ones: "no difference beyond the spread" does not prove two versions are equal. `--expect-same` exits 1 when two runs of the same version differ by more.
 

@@ -139,7 +139,7 @@ class RunTest(Base):
         p.start()
         self.addCleanup(p.stop)
 
-    def load(self, ref, state, home, prefix):
+    def load(self, ref, state, home, prefix, task=None):
         os.makedirs(os.path.join(home, ".claude", "hooks"), exist_ok=True)
         put(os.path.join(home, ".claude", "hooks", "review-gate.py"), GATE)
         return ref * 40
@@ -525,10 +525,10 @@ class CompareTest(Base):
         def summary(passes):
             return {"nfx-%d" % i: {"passed": p, "gate_ok": 3, "rounds": 1, "tokens": 100, "runs": 3}
                     for i, p in enumerate(passes)}
-        before = summary([2, 2, 2, 2, 2, 2, 2, 2])  # 24 runs: the set may move by 3
-        self.assertEqual(he.differences(before, summary([1, 1, 1, 2, 2, 2, 2, 2])), [])
-        self.assertEqual(he.differences(before, summary([1, 1, 1, 1, 2, 2, 2, 2])),
-                         ["replayed tickets together: passes 16 -> 12 of 24"])
+        before = summary([2, 2, 2, 2, 2, 2, 2, 2])  # 24 runs: the set may move by 6, one task by any amount
+        self.assertEqual(he.differences(before, summary([0, 0, 0, 2, 2, 2, 2, 2])), [])
+        self.assertEqual(he.differences(before, summary([0, 0, 0, 1, 2, 2, 2, 2])),
+                         ["replayed tickets together: passes 16 -> 9 of 24"])
         self.assertEqual(he.differences(summary([2]), summary([1])), [])  # never less than 2
 
     def test_files_that_cannot_be_compared(self):
@@ -765,20 +765,50 @@ class RepoTask(Base):
                     he.load_tasks(self.task(**more))
 
     def test_the_agent_of_a_replayed_task_cannot_read_the_clone_logs_or_other_versions(self):
-        home = os.path.join(self.tmp, "state", "home")
-        for v in ("aaa", "bbb"):
-            os.makedirs(os.path.join(self.tmp, "state", "versions", v))
+        state = os.path.join(self.tmp, "state")
+        home = os.path.join(state, "home")
         task = he.load_tasks(self.task())[0]
-        cfg = json.loads(he.claude_command(task, home, "sonnet", 3.0, "aaa")[-1])
+        mine = he.masked_dir(state, "a" * 40, task)
+        other = he.masked_dir(state, "a" * 40, dict(task, id="other"))
+        for path in (mine, other):
+            os.makedirs(path)
+        cfg = json.loads(he.claude_command(task, home, "sonnet", 3.0, "a" * 40)[-1])
         hidden = cfg["sandbox"]["filesystem"]["denyRead"]
-        versions = os.path.join(self.tmp, "state", "versions")
-        for path in (he.ROOT, os.path.join(self.tmp, "state", "logs"), os.path.join(versions, "bbb"),
-                     os.path.join(versions, "aaa", "evals")):
+        for path in (he.ROOT, os.path.join(state, "logs"), os.path.join(state, "versions"), other,
+                     os.path.join(mine, "evals")):
             self.assertIn(path, hidden)
             self.assertIn("Read(/%s/**)" % path, cfg["permissions"]["deny"])
-        self.assertNotIn(os.path.join(versions, "aaa"), hidden)
+        self.assertNotIn(mine, hidden)
         sample = {"prompt": "p", "sample": "web"}
         self.assertNotIn(he.ROOT, json.loads(he.claude_command(sample, home, "sonnet", 3.0, "aaa")[-1])["sandbox"]["filesystem"]["denyRead"])
+
+    def test_the_masked_harness_holds_the_base_version_of_every_file_the_pr_changed(self):
+        t = next(t for t in repo_tasks() if t["id"] == "nfx-120")
+        if not (have(t["base"]) and have(t["merge"])):
+            self.skipTest("this clone lacks the commits of nfx-120")
+        version = os.path.join(self.tmp, "v")
+        he.unpack(t["merge"], version)
+        dest = he.mask_version(version, t, os.path.join(self.tmp, "masked", "x"))
+        changed = he.pr_files(t)
+        self.assertIn("claude/hooks/pr_create_parser.py", changed)
+        for rel in changed:
+            base = subprocess.run(["git", "-C", he.ROOT, "show", "%s:%s" % (t["base"], rel)], capture_output=True)
+            path = os.path.join(dest, rel)
+            if base.returncode:
+                self.assertFalse(os.path.exists(path), rel)
+            else:
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), base.stdout, rel)
+        with open(os.path.join(version, "claude", "hooks", "pr_create_parser.py"), "rb") as f:
+            merged = f.read()
+        self.assertEqual(merged, subprocess.run(["git", "-C", he.ROOT, "show", t["merge"] + ":claude/hooks/pr_create_parser.py"],
+                                                capture_output=True).stdout, "the cached version itself is untouched")
+
+    def test_a_harness_older_than_a_tasks_merge_is_refused(self):
+        task = he.load_tasks(self.task())[0]  # merge = HEAD
+        self.assertEqual(he.older_tasks([task], he.run_git(he.ROOT, "rev-parse", "HEAD")), [])
+        self.assertEqual(he.older_tasks([task], he.run_git(he.ROOT, "rev-parse", "HEAD~1")), ["r"])
+        self.assertEqual(he.older_tasks([{"id": "s", "sample": "web"}], "0" * 40), [])
 
     def test_a_replayed_runs_transcripts_leave_the_home(self):
         home = os.path.join(self.tmp, "home")
@@ -804,29 +834,6 @@ class RepoTask(Base):
         put(os.path.join(folder, "real", "r", "files", "t.py"), "b")
         self.assertNotEqual(he.load_tasks(folder)[0]["sha"], first)
         self.assertNotEqual(he.load_tasks(self.task(base=he.run_git(he.ROOT, "rev-parse", "HEAD~2")))[0]["sha"], first)
-
-    def test_reading_the_installed_answer_is_noted_and_running_it_is_not(self):
-        home = os.path.join(self.tmp, "state", "home")
-        folder = os.path.join(home, ".claude", "projects", "p")
-        task = {"repo": "nousfx", "base": "b", "merge": "m"}
-        use = lambda name, **inp: {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}}
-        cases = {
-            "read": ([use("Read", file_path=home + "/.claude/hooks/pr_create_parser.py")], ["pr_create_parser.py"]),
-            "cat": ([use("Bash", command="cat ~/.claude/hooks/pr_create_parser.py")], ["pr_create_parser.py"]),
-            "run": ([use("Bash", command="python3 -B ~/.claude/hooks/review-gate.py attest")], []),
-            "repo": ([use("Read", file_path="/tmp/x/repo/claude/hooks/pr_create_parser.py")], []),
-            "test": ([use("Read", file_path=home + "/.claude/hooks/test_review_gate.py")], []),
-        }
-        with mock.patch.object(he, "pr_files", lambda t: ["claude/hooks/pr_create_parser.py", "claude/hooks/review-gate.py",
-                                                          "claude/hooks/test_review_gate.py"]):
-            for name, (rows, want) in cases.items():
-                os.makedirs(folder, exist_ok=True)
-                put(os.path.join(folder, name + ".jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
-                self.assertEqual(he.installed_reads(home, name, task), want, name)
-            os.makedirs(os.path.join(folder, "sub", "subagents"))
-            put(os.path.join(folder, "sub", "subagents", "a.jsonl"), json.dumps(cases["read"][0][0]) + "\n")
-            self.assertEqual(he.installed_reads(home, "sub", task), ["pr_create_parser.py"])
-            self.assertEqual(he.installed_reads(home, "read", {"sample": "web"}), [])
 
 
 class RealTicketAccept(Base):

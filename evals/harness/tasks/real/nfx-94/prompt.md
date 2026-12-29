@@ -23,3 +23,13 @@ Out: owner-only overrides (separate ticket); changes to `tier.py` or the local `
 * [ ] A body with no Review-Tier line still passes (known hole unchanged)
 * [ ] The risk_paths-only error still compares against the measured tier
 * [ ] `python3 -B claude/hooks/test_review_gate_ci_tier.py` passes
+
+## Interface notes
+
+These come from the tests the work is scored with; where they say more than the text above, or differ from it, they win.
+
+Hidden tests check `verify-tier` when tier.py's only reason is a `Tier 2: could not ...` fallback:
+
+* A claim below Tier 3 fails with exit 2, and stderr has `could not measure` and the cause (for example `git timed out`). An owner's `override: computed 3` fails the same way.
+* `Review-Tier: 3` passes, and stdout says `could not measure`.
+* A body with no Review-Tier line still passes, and stdout says `known hole`.

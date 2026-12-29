@@ -20,3 +20,9 @@ Out: the shared stamp runner and `[check]` reader.
 
 * The fresh index is slower on big repos: measure on NousFX; it runs once per stamp.
 * A stale stamp already recorded: it simply stops matching after the fix; the loop re-marks.
+
+## Interface notes
+
+These come from the tests the work is scored with; where they say more than the text above, or differ from it, they win.
+
+Hidden tests call `worktree_tree(path)` and `head_tree(repo)` of `review-gate.py` and require, besides the two criteria: files hidden by `--skip-worktree` or `--assume-unchanged` stay out (the tree equals HEAD's); a file force-added (`git add -f`) and staged counts before its commit; a new untracked ignored file stays out; the tree is the same from a subfolder of the repo; a branch with no commit yet hashes its files.

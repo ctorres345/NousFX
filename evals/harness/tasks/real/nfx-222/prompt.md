@@ -35,3 +35,15 @@ Out: treating a helper as a test file automatically; other languages; `cannot im
 * The import error names a module, not a path: match by module name, and with no match print today's output.
 * An import error the passing run also printed is noise: ignore it.
 * A helper that a doc or other non-test file mentions counts as production (`yes`). The rule is stated in references/testfail.md.
+
+## Interface notes
+
+These come from the tests the work is scored with; where they say more than the text above, or differ from it, they win.
+
+Hidden tests check the output of `testfail.py run` and `attest` (identical for both):
+
+* A matched helper: verdict `build`, with `added helper <path>` and the `[check] tests` hint.
+* A matched production module: verdict `yes`, with a line `  failing: import <path>`, and no `[check] tests` hint.
+* Each failing suite on its own line `  suite: <name>`: `test_newmod.py` from a `FAIL test_newmod.py (Ns)` runner line, `test_other` from unittest's `_FailedTest`.
+* Packages: `from pkg import core` (with `pkg/core.py` added) matches `pkg/core.py`; a submodule only its own package's `__init__.py` imports is production (`failing: import pkg/internal.py`), not a helper; a helper package stays a helper when a doc uses its submodule's name as a plain word (`added helper testkit/config.py`).
+* A pytest-style prefixed `E   ModuleNotFoundError: ...` line is matched too.

@@ -58,7 +58,7 @@ if os.path.basename(path) in %r:
 """
 KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
 SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
-SPREAD_SET = 0.15  # replayed tickets together: passes differ by at most 15% of their runs, and never less than 2 (NFX-358)
+SPREAD_SET = 0.25  # replayed tickets together: passes differ by at most 25% of their runs, and never less than 2 (NFX-358)
 REPLAYED = re.compile(r"nfx-\d+$")
 
 
@@ -219,12 +219,42 @@ def unpack(sha, version):
     os.rename(tmp, version)
 
 
-def load_harness(ref, state, home, prefix):
-    """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha."""
+def masked_dir(state, sha, task):
+    return os.path.join(state, "masked", "%s-%s" % (sha[:12], task["id"]))
+
+
+def mask_version(version, task, dest):
+    """A copy of the harness version with every file the task's merged PR changed put back as it was at the task's base:
+    the harness under test is newer than the base, so it would otherwise hold the merged answer, tests included. Both
+    versions in a comparison get the same mask, as long as both are newer than the task's merge (NFX-358)."""
+    if os.path.isdir(dest):
+        return dest
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=os.path.dirname(dest))
+    os.rmdir(tmp)
+    shutil.copytree(version, tmp, symlinks=True)
+    for rel in pr_files(task):
+        path = os.path.join(tmp, rel)
+        r = subprocess.run(["git", "-C", ROOT, "show", "%s:%s" % (task["base"], rel)], env=plain_env(), capture_output=True)
+        if os.path.lexists(path) and not os.path.isdir(path):
+            os.remove(path)
+        if r.returncode == 0:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(r.stdout)
+    os.rename(tmp, dest)
+    return dest
+
+
+def load_harness(ref, state, home, prefix, task=None):
+    """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha.
+    For a replayed task, the synced copy is the version with that task's answer masked (mask_version)."""
     sha = run_git(ROOT, "rev-parse", "--verify", ref + "^{commit}")
     version = os.path.join(state, "versions", sha)
     if not os.path.isdir(version):
         unpack(sha, version)
+    if task and "repo" in task:
+        version = mask_version(version, task, masked_dir(state, sha, task))
     clear_home(home)
     sync_state = os.path.join(state, "sync-state", sha)
     clear_folder(sync_state, ("outside-skills",))
@@ -358,15 +388,17 @@ def restore_git(repo, state):
         raise BadCopy(str(e))
 
 
-def hidden_paths(home, sha):
+def hidden_paths(home, sha, task):
     """What a replayed task's agent must not read: this clone (later commits, the merged code, the hidden tests in
-    evals/harness/tasks/real), the eval's logs, results and old transcripts, other unpacked versions, and the parts of the
-    version under test that only record history. The parts the installed harness runs from stay readable (NFX-358)."""
+    evals/harness/tasks/real), the eval's logs and results, the unmasked versions, other tasks' masked copies, and the parts
+    of its own masked copy that only record history. The masked copy the harness runs from stays readable (NFX-358)."""
     state = os.path.dirname(home)
-    out = [ROOT, os.path.join(state, "logs"), os.path.join(state, "results")]
-    versions = os.path.join(state, "versions")
-    out += [os.path.join(versions, v) for v in (os.listdir(versions) if os.path.isdir(versions) else []) if v != sha]
-    out += [os.path.join(versions, sha, p) for p in ("evals", "CHANGELOG.md", "changelog.d", ".git")]
+    out = [ROOT, os.path.join(state, "logs"), os.path.join(state, "results"), os.path.join(state, "versions")]
+    mine = masked_dir(state, sha, task)
+    masked = os.path.dirname(mine)
+    out += [os.path.join(masked, m) for m in (os.listdir(masked) if os.path.isdir(masked) else [])
+            if os.path.join(masked, m) != mine]
+    out += [os.path.join(mine, p) for p in ("evals", "CHANGELOG.md", "changelog.d", ".git")]
     return [p for p in out if not os.path.realpath(home).startswith(os.path.realpath(p).rstrip(os.sep) + os.sep)]
 
 
@@ -385,7 +417,7 @@ def run_settings(home, hidden=()):
 
 
 def claude_command(task, home, model, budget, sha=""):
-    hidden = hidden_paths(home, sha) if "repo" in task else ()
+    hidden = hidden_paths(home, sha, task) if "repo" in task else ()
     return ["claude", "-p", task["prompt"], "--output-format", "json", "--model", model, "--permission-mode", "acceptEdits",
             "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home, hidden))]
 
@@ -490,36 +522,6 @@ def review_rounds(home, session):
     return sum(len(ids) == 1 for ids in calls.values())
 
 
-READ_WORDS = re.compile(r"(^|[\s|;&(])(cat|head|tail|less|more|sed|awk|grep|rg|diff|cmp|cp|view|bat|nl|strings|xxd|od)\b")
-
-
-def installed_reads(home, session, task):
-    """Files of the merged answer that the agent may have read from the harness under test, which holds that answer when it is
-    newer than the task's base: Read, Grep or Glob on such a path, or a shell command that names one with a reading tool.
-    Running a harness script is not reading it. A heuristic, written to the note for a person to look at; it is not a score."""
-    if "repo" not in task or not session:
-        return []
-    names = {os.path.basename(p) for p in pr_files(task) if not os.path.basename(p).startswith("test_")}
-    roots = (home, os.path.join(os.path.dirname(home), "versions"), "~/.claude", "~/.agents", "$HOME/.claude", "$HOME/.agents")
-    found = set()
-    paths = glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", session + ".jsonl"))
-    paths += glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", session, "**", "*.jsonl"), recursive=True)
-    for path in paths:
-        for row in review_replay._read_jsonl(path):
-            if row.get("type") != "assistant":
-                continue
-            for b in review_replay._blocks(row):
-                if b.get("type") != "tool_use":
-                    continue
-                text = json.dumps(b.get("input") or {})
-                if not any(r in text for r in roots):
-                    continue
-                reading = b.get("name") in ("Read", "Grep", "Glob") or (
-                    b.get("name") == "Bash" and READ_WORDS.search(str((b.get("input") or {}).get("command", ""))))
-                found.update(n for n in names if reading and n in text)
-    return sorted(found)
-
-
 def move_transcripts(home, session, dest):
     """Move one run's transcripts out of the eval home, where the next run of the same task could read this attempt."""
     if not session:
@@ -536,6 +538,7 @@ def gate_result(home, repo, tmp):
     gate = [sys.executable, "-B", os.path.join(home, ".claude", "hooks", "review-gate.py")]
     readable = [os.path.join(home, ".claude", "hooks"), os.path.join(home, ".claude", "skills"),
                 os.path.join(home, ".agents", "skills"), os.path.join(os.path.dirname(home), "versions"),
+                os.path.join(os.path.dirname(home), "masked"),
                 os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "local.toml")]
 
     def ask(*args):
@@ -655,7 +658,6 @@ def run_task(task, n, args, home, sha, prefix, logs):
         usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
         session = data.get("session_id", "")
         rounds = "" if note == "timeout" else review_rounds(home, session)
-        leaked = installed_reads(home, session, task)
         if "repo" in task:
             move_transcripts(home, session, os.path.join(logs, "transcripts"))
         tokens = sum(u.get(k, 0) for u in usage for k in TOKEN_KEYS)
@@ -669,8 +671,7 @@ def run_task(task, n, args, home, sha, prefix, logs):
             "output_tokens": sum(u.get("outputTokens", 0) for u in usage) or "",
             "cost_usd": "" if data.get("total_cost_usd") is None else "%.4f" % data["total_cost_usd"],
             "seconds": seconds, "claude_version": args.claude_version, "session_id": session,
-            "note": "; ".join(x for x in (note or ("" if ok else (why or "acceptance failed").splitlines()[-1][:120]),
-                                          "read installed " + ", ".join(leaked) if leaked else "") if x)}
+            "note": note or ("" if ok else (why or "acceptance failed").splitlines()[-1][:120])}
 
 
 def read_csv(path):
@@ -691,6 +692,13 @@ def gate_prefix():
     return nousfx_prefix.resolve(os.path.join(nousfx_sync.user_home(), ".config", "nousfx"), nousfx_sync.SyncError)[0]
 
 
+def older_tasks(tasks, sha):
+    """Replayed tasks whose merge the harness at `sha` does not contain."""
+    return [t["id"] for t in tasks if "repo" in t and subprocess.run(
+        ["git", "-C", ROOT, "merge-base", "--is-ancestor", t["merge"], sha], env=plain_env(),
+        capture_output=True).returncode != 0]
+
+
 def cmd_run(args):
     if args.weekly_percent >= WEEKLY_STOP:
         raise EvalError("weekly usage is at %d%%, and evals stop at %d%%. Wait for the reset." % (args.weekly_percent, WEEKLY_STOP))
@@ -706,6 +714,10 @@ def cmd_run(args):
     with home_lock(state):
         check_login(home)
         sha = load_harness(args.harness, state, home, prefix)
+        older = older_tasks(tasks, sha)
+        if older:
+            raise EvalError("the harness %s is older than the merge of %s; a replayed task needs a newer harness, or its mask "
+                            "would differ between versions" % (args.harness, ", ".join(older)))
         done = set()
         if os.path.exists(out):
             shas = {t["id"]: t["sha"] for t in tasks}
@@ -721,8 +733,20 @@ def cmd_run(args):
         os.makedirs(os.path.dirname(out), exist_ok=True)
         todo = [(t, n) for n in range(1, args.runs + 1) for t in tasks if (t["id"], n) not in done]
         print("%s: harness %s, %d run(s) to do, %d kept" % (args.label, sha[:9], len(todo), len(done)), flush=True)
+        # The sample tasks share one home; each replayed task gets the home synced from its own masked copy.
+        groups = [[x for x in todo if "repo" not in x[0]]] + [[x for x in todo if x[0] is t] for t in tasks if "repo" in t]
+        failed = None
         with ending_like_ctrl_c():
-            failed = run_all(todo, args, home, sha, prefix, logs, out)
+            for group in [g for g in groups if g]:
+                try:
+                    if "repo" in group[0][0]:  # the plain home from above serves the sample tasks
+                        load_harness(args.harness, state, home, prefix, group[0][0])
+                except KeyboardInterrupt:
+                    failed = "interrupted"
+                    break
+                failed = run_all(group, args, home, sha, prefix, logs, out)
+                if failed:
+                    break
     if failed:
         print("stopped: %s\nFinished runs are kept in %s; fix the cause and rerun with --resume" % (failed, out), file=sys.stderr)
         return 1
@@ -785,6 +809,8 @@ def differences(a, b):
     for task in a:
         x, y = a[task], b[task]
         for key, name in (("passed", "passes"), ("gate_ok", "gate results as expected")):
+            if key == "passed" and REPLAYED.match(task):
+                continue  # kept near half passes on purpose, so one task's passes swing; the set limit below counts them
             if abs(x[key] - y[key]) > SPREAD_PASSES:
                 out.append("%s: %s %d -> %d" % (task, name, x[key], y[key]))
         if abs(x["rounds"] - y["rounds"]) > SPREAD_ROUNDS:
