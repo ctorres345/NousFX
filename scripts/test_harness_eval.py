@@ -747,7 +747,8 @@ class RepoTask(Base):
                              ["refs/heads/main", "refs/heads/p/EVAL-1", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])
             self.assertEqual(he.run_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "p/EVAL-1")
             src = he.repo_path(t)
-            want = set(he.run_git(src, "ls-tree", "-r", "--name-only", t["base"]).splitlines()) | {".nousfx/project.toml"}
+            want = {p for p in he.run_git(src, "ls-tree", "-r", "--name-only", t["base"]).splitlines()
+                    if p.split("/")[0] not in he.APP_AGENT_FOLDERS} | {".nousfx/project.toml"}
             self.assertEqual(set(he.run_git(repo, "ls-files").splitlines()), want)
             with open(os.path.join(repo, ".nousfx", "project.toml")) as f:
                 toml = f.read()
@@ -790,6 +791,7 @@ class RepoTask(Base):
         put(os.path.join(state, he.REPOS_FILE), json.dumps({"app": app}))
         cfg = json.loads(he.claude_command(dict(task, repo="app"), home, "sonnet", 3.0, "a" * 40)[-1])
         self.assertIn(app, cfg["sandbox"]["filesystem"]["denyRead"])
+        self.assertIn(os.path.dirname(he.ROOT), cfg["sandbox"]["filesystem"]["denyRead"], "other clones beside this one")
         sample = {"prompt": "p", "sample": "web"}
         self.assertNotIn(he.ROOT, json.loads(he.claude_command(sample, home, "sonnet", 3.0, "aaa")[-1])["sandbox"]["filesystem"]["denyRead"])
 
@@ -818,9 +820,12 @@ class RepoTask(Base):
         os.makedirs(os.path.join(folder, "s1", "subagents"))
         put(os.path.join(folder, "s1.jsonl"))
         put(os.path.join(folder, "s2.jsonl"))
-        he.move_transcripts(home, "s1", os.path.join(self.tmp, "logs"))
-        self.assertEqual(os.listdir(folder), ["s2.jsonl"])
-        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "logs"))), ["s1", "s1.jsonl"])
+        he.move_transcripts(home, os.path.join(self.tmp, "logs"))  # a timed-out run has no session id: all go
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "logs"))), ["s1", "s1.jsonl", "s2.jsonl"])
+        put(os.path.join(folder, "s1.jsonl"))
+        he.move_transcripts(home, os.path.join(self.tmp, "logs"))
+        self.assertIn("s1.jsonl-again", os.listdir(os.path.join(self.tmp, "logs")))
 
     def test_list_shows_the_ticket(self):
         code, out = self.call("list", "--tasks", self.task())

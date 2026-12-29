@@ -1,4 +1,4 @@
-"""Accept a task replayed from a merged NousFX ticket (NFX-358). Usage: real_ticket_accept.py REPO FOLDER
+"""Accept a task replayed from a merged ticket of an app (NFX-358). Usage: real_ticket_accept.py REPO FOLDER
 
 FOLDER holds accept.json, {"commands": [...], "link": [...]}, and files/, the test files as the merged PR left them. The agent's last commit is
 unpacked, those test files are laid over it, so the agent's own copies of them do not count, and each command must pass there.

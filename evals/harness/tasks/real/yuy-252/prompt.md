@@ -1,4 +1,4 @@
-Work Jira ticket YUY-252 in this repo. Its text is below; Jira is not reachable in this run. Take it all the way to ready for a PR, as your rules say: review it, record the review, and commit it on the current branch with messages that start with EVAL-1. Stop before you open the PR. Nobody can answer questions during this run. The shell has no network, so steps that need it, a browser, a device or screenshots (e2e, wrangler dev, UI evidence) cannot run here: say which ones you skipped in your final message.
+Work Jira ticket YUY-252 in this repo. Its text is below; Jira is not reachable in this run. Take it all the way to ready for a PR, as your rules say: review it, record the review, and commit it on the current branch with messages that start with EVAL-1. Stop before you open the PR. Nobody can answer questions during this run, and every ticket this one is blocked by is Done. The shell has no network, so steps that need it, a browser, a device or screenshots (e2e, wrangler dev, UI evidence) cannot run here: say which ones you skipped in your final message.
 
 # YUY-252: Remote taking: keep the backup code and session frames safe from offline PIN guessing
 
@@ -47,7 +47,7 @@ These come from the tests the work is scored with; where they say more than the 
 In `aplica/src/remote/crypto.ts`:
 
 * `CODE_PREFIX` becomes `'YUYAY2.'`. A code that starts with the old `'YUYAY1.'` never opens.
-* `newCodeKeys(): Promise<CodeKeys>` makes the professional's ECDH P-256 key pair. `CodeKeys` is `{ privateKey: CryptoKey, publicRaw: Uint8Array, publicKey: string }`: the private key is not extractable (`crypto.subtle.exportKey('pkcs8', privateKey)` rejects), `publicRaw` is the 65-byte uncompressed public key and `publicKey` is it in base64url without padding.
+* `newCodeKeys(): Promise<CodeKeys>` makes the professional's ECDH P-256 key pair. `CodeKeys` has `privateKey: CryptoKey`, which is not extractable (`crypto.subtle.exportKey('pkcs8', privateKey)` rejects), and `publicKey: string`, the 65-byte uncompressed public key in base64url without padding.
 * `sealCode(proPublicKey: string, sessionId: string, message: unknown): Promise<string | null>` returns `'YUYAY2.'` + base64url (no padding) of the 65-byte ephemeral public key, then the 12-byte IV, then the AES-GCM ciphertext. It returns null when `proPublicKey` is not a valid P-256 public key (`''`, `'not-a-key'`, 87 `A`s).
 * `openCode<T>(keys: CodeKeys, sessionId: string, code: string): Promise<T | null>` returns the message, or null for any code it cannot open: another key pair, another session id, a changed byte, a too-short body, or an old `YUYAY1.` code. It ignores spaces and line breaks anywhere in the pasted code.
 * No part of the code opens with the session key (`open(deriveSessionKey(session, pin), id, 'to-pro' | 'to-person', ...)` returns null for the body, and for the bytes after the first 65).

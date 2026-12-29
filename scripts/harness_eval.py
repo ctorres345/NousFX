@@ -59,6 +59,7 @@ if os.path.basename(path) in %r:
 KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
 SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
 SPREAD_SET = 0.25  # replayed tickets together: passes differ by at most 25% of their runs, and never less than 2 (NFX-358)
+APP_AGENT_FOLDERS = (".claude", ".agents")
 REPOS_FILE = "repos.json"  # in the state folder: {"yuyay": "/path/to/clone"}; default: a folder beside this repo
 
 
@@ -308,6 +309,8 @@ def unpack_base(task, repo):
             tar.extractall(repo, filter="tar")
     if p.returncode != 0:
         raise EvalError("git archive of %s failed; a repo task needs the full history of this clone" % task["base"][:9])
+    for own in APP_AGENT_FOLDERS:  # the app's own agents and skills of that time would shadow the harness under test
+        shutil.rmtree(os.path.join(repo, own), ignore_errors=True)
     path = os.path.join(repo, ".nousfx", "project.toml")
     text = ""
     if os.path.exists(path):
@@ -398,7 +401,9 @@ def hidden_paths(home, sha, task):
     version under test that hold the hidden tests or history. The rest of that version stays readable: the harness runs
     from it (NFX-358)."""
     state = os.path.dirname(home)
-    out = [ROOT, repo_path(task, state), os.path.join(state, "logs"), os.path.join(state, "results")]
+    clone = repo_path(task, state)
+    out = [ROOT, clone, os.path.dirname(ROOT), os.path.dirname(clone), os.path.join(state, "logs"),
+           os.path.join(state, "results")]
     versions = os.path.join(state, "versions")
     out += [os.path.join(versions, v) for v in (os.listdir(versions) if os.path.isdir(versions) else []) if v != sha]
     out += [os.path.join(versions, sha, p) for p in ("evals", "CHANGELOG.md", "changelog.d", ".git")]
@@ -525,13 +530,17 @@ def review_rounds(home, session):
     return sum(len(ids) == 1 for ids in calls.values())
 
 
-def move_transcripts(home, session, dest):
-    """Move one run's transcripts out of the eval home, where the next run of the same task could read this attempt."""
-    if not session:
-        return
-    os.makedirs(dest, exist_ok=True)
-    for path in glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", glob.escape(session) + "*")):
-        shutil.move(path, os.path.join(dest, os.path.basename(path)))
+def move_transcripts(home, dest):
+    """Move every transcript out of the eval home, where the next run of the same task could read this attempt. Replayed
+    tasks run one at a time, so all there is this run's, also when it timed out and has no session id, or older leftovers."""
+    paths = glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", "*"))
+    if paths:
+        os.makedirs(dest, exist_ok=True)
+    for path in paths:
+        target = os.path.join(dest, os.path.basename(path))
+        while os.path.exists(target):
+            target += "-again"
+        shutil.move(path, target)
 
 
 def gate_result(home, repo, tmp):
@@ -659,9 +668,11 @@ def run_task(task, n, args, home, sha, prefix, logs):
             ok, why = False, str(e)
         usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
         session = data.get("session_id", "")
-        rounds = "" if note == "timeout" else review_rounds(home, session)
-        if "repo" in task:
-            move_transcripts(home, session, os.path.join(logs, "transcripts"))
+        try:
+            rounds = "" if note == "timeout" else review_rounds(home, session)
+        finally:
+            if "repo" in task:
+                move_transcripts(home, os.path.join(logs, "transcripts"))
         tokens = sum(u.get(k, 0) for u in usage for k in TOKEN_KEYS)
         if not tokens and note != "timeout":
             raise EvalError("claude reported no token usage for %s" % task["id"])
@@ -723,6 +734,11 @@ def cmd_run(args):
         os.makedirs(logs, exist_ok=True)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         todo = [(t, n) for n in range(1, args.runs + 1) for t in tasks if (t["id"], n) not in done]
+        if any("repo" in t for t, _ in todo):
+            # Replayed tasks build on each other's merges, and one run's copy, hidden tests and transcript would be
+            # readable by a run beside it, so they run one at a time.
+            args.jobs = 1
+            move_transcripts(home, os.path.join(logs, "transcripts-before"))
         print("%s: harness %s, %d run(s) to do, %d kept" % (args.label, sha[:9], len(todo), len(done)), flush=True)
         with ending_like_ctrl_c():
             failed = run_all(todo, args, home, sha, prefix, logs, out)

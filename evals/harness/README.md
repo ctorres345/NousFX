@@ -56,15 +56,15 @@ They come from Yuyay (web: Vite, React, vitest), not from NousFX. A NousFX ticke
 
 **The app's clone.** The runner reads `base` and `merge` from a local clone with full history: the folder named in `~/.config/nousfx/evals/repos.json` (`{"yuyay": "~/Projects/Yuyay"}`), else a folder beside this repo with the same name in any case (`~/Projects/Yuyay`). The agent never sees it.
 
-**No answer in the copy.** The copy holds the files of `base` in one new commit, with no history, and its origin holds the same commit: no later commit, PR or test is reachable from it. Its `.nousfx/project.toml` keeps everything but `[check]`, which becomes the task's own check. `setup` (`npm ci`) runs in the copy before the agent starts, outside its sandbox (which has no network); a setup that fails or changes a tracked file stops the run.
+**No answer in the copy.** The copy holds the files of `base`, without the app's own `.claude` and `.agents` (agents and skills of that time would stand in for the harness under test), in one new commit, with no history, and its origin holds the same commit: no later commit, PR or test is reachable from it. Its `.nousfx/project.toml` keeps everything but `[check]`, which becomes the task's own check. `setup` (`npm ci`) runs in the copy before the agent starts, outside its sandbox (which has no network); a setup that fails or changes a tracked file stops the run.
 
-**What the agent cannot read.** For a replayed task the run hides, from the shell and the file tools: the app's clone, this clone (the hidden tests in `tasks/real/`), the eval's logs and results, every other unpacked harness version, and the parts of the version under test that hold tests or history (`evals`, `CHANGELOG.md`, `changelog.d`, `.git`). Each run's transcript moves to its log folder when the run ends, so the next run of the same task cannot read it. `GH_*` and `GITHUB_*` variables are dropped.
+**What the agent cannot read.** For a replayed task the run hides, from the shell and the file tools: the app's clone, this clone (the hidden tests in `tasks/real/`), the folders that hold those two clones (other clones and worktrees sit beside them), the eval's logs and results, every other unpacked harness version, and the parts of the version under test that hold tests or history (`evals`, `CHANGELOG.md`, `changelog.d`, `.git`). Each run's transcript moves to its log folder when the run ends, so the next run of the same task cannot read it. `GH_*` and `GITHUB_*` variables are dropped. Replayed tasks run one at a time whatever `-j` says: several tickets build on each other's merges, and a run beside another could read its copy and hidden tests.
 
 **Selection rule.** Written before any scored run (rewritten on 2026-12-29 for app tickets, still before any). A ticket is used when:
 
 1. it is Done, `env-none`, `size-S` or `size-M` or no size label (the security audit tickets have none), and in an app repo whose answer cannot be in the harness (not NousFX), with no Via ticket;
 2. it needs no quota-limited service (agy, Gemini, a local model, an emulator);
-3. its merged PR shows at least two review rounds with a fix after round 1;
+3. its merged PR's body records at least two review rounds, with a fix after round 1 (the PR body is the record: the commits are often squashed into one);
 4. the tests its PR added fail on `base` and pass on `merge` (`RealTicketAccept`), with no timeout;
 5. every string, name, key and exit code its added tests check is in the prompt: the ticket text, or the "Interface notes" section. A ticket whose tests contradict its own text is dropped;
 6. its tests do not time the code (a test with a millisecond limit passes or fails with the machine's load);
@@ -83,13 +83,17 @@ Calibration week: the week of 2027-01-04 (Cesar left the pick to the thread on 2
 
 Dropped after calibration: none yet.
 
+The calibration run picks the tasks, so it is not reused as a baseline: a comparison runs `main` again next to the change.
+
+Known limits of the set: all 8 come from one repo and one month, five touch the vault's save path and three share `remote.test.ts`, so they count for less than 8 independent tasks. YUY-254's ticket names `savedRef`, which its base already replaced with the save queue; its interface notes say so. YUY-289's tests score only its two small parts, so it may pass 5 of 5 and be dropped.
+
 To check the task files without calling a model: `python3 -B scripts/test_harness_eval.py RepoTask RealTicketAccept`. Add `NOUSFX_EVAL_ACCEPT=1` to also run each ticket's tests on its base and merge commits (about 2 minutes; `npm ci` needs the network).
 
 ## Expected spread
 
 Written before any scored run. Do not edit it after seeing results.
 
-Agent runs vary. Two runs of 3 per task count as **the same** when, for every task:
+Agent runs vary. Two runs of 3 per task (5 for replayed tickets) count as **the same** when, for every task:
 
 1. passes differ by at most 1;
 2. gate results as expected differ by at most 1;
