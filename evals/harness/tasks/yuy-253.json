@@ -1,0 +1,12 @@
+{
+  "id": "yuy-253",
+  "ticket": "YUY-253",
+  "repo": "yuyay",
+  "base": "3d7966dbd4ea4c58d5ed9794ace390bd56b9a165",
+  "merge": "0f1b7e1f6215fb23df3ff6b28c1203a7da3504d3",
+  "prompt_file": "real/yuy-253/prompt.md",
+  "setup": "npm ci --no-audit --no-fund",
+  "check": "npm run lint && npm test",
+  "accept": "python3 -B {task_dir}/real_ticket_accept.py {repo} {task_dir}/real/yuy-253",
+  "gate": "allow"
+}

@@ -1,0 +1,8 @@
+{
+  "commands": [
+    "npx vitest run aplica/src/lockVault.test.ts aplica/src/saveQueue.test.ts"
+  ],
+  "link": [
+    "node_modules"
+  ]
+}

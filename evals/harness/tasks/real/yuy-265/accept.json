@@ -1,0 +1,8 @@
+{
+  "commands": [
+    "npx vitest run aplica/src/remote.test.ts aplica/worker/relay.test.ts"
+  ],
+  "link": [
+    "node_modules"
+  ]
+}

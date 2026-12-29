@@ -42,45 +42,48 @@ A usage limit, a lost sign-in, a network error or a missing tool stops the runne
 
 ## Replayed tickets (NFX-358)
 
-The three tasks above passed 27 of 27 runs, so they cannot show that a change helped. The replayed tasks are real merged NousFX tickets: the agent gets the repo as it was before the ticket and the ticket's text, and must pass the tests the merged PR added.
+The three tasks above passed 27 of 27 runs, so they cannot show that a change helped. The replayed tasks are real merged tickets of an app: the agent gets the app's repo as it was before the ticket and the ticket's text, and must pass the tests the merged PR added.
+
+They come from Yuyay (web: Vite, React, vitest), not from NousFX. A NousFX ticket changed the harness itself, so the harness under test would hold its merged answer, and putting the old files back breaks today's skills (tried and dropped on 2026-12-29).
 
 | Part | What it is |
 |---|---|
-| `tasks/nfx-N.json` | `repo: "nousfx"`, `base` (the PR's merge-base), `merge` (the merge commit), `ticket`, `prompt_file`, `check`, `accept`, `gate: allow` |
-| `tasks/real/nfx-N/prompt.md` | the ticket's Goal, Scope and Acceptance criteria, with lines the agent cannot act on taken out (a session it never saw, `run_checks.py` as proof), plus the same closing ask as `flutter-greeting` |
-| `tasks/real/nfx-N/files/` | the test files exactly as the merge commit has them |
-| `tasks/real/nfx-N/accept.json` | the commands that must pass |
-| `tasks/real_ticket_accept.py` | unpacks the agent's last commit, lays `files/` over it (so the agent's own edits to those tests do not count), runs the commands |
+| `tasks/yuy-N.json` | `repo: "yuyay"`, `base` (the PR's merge-base), `merge` (the merge commit), `ticket`, `prompt_file`, `setup`, `check`, `accept`, `gate: allow` |
+| `tasks/real/yuy-N/prompt.md` | the ticket's text from Jira, plus "Interface notes" written from the hidden tests, and the same closing ask as `flutter-greeting` |
+| `tasks/real/yuy-N/files/` | the test files exactly as the merge commit has them |
+| `tasks/real/yuy-N/accept.json` | the commands that must pass, and `link`: what to link in from the copy (`node_modules`) |
+| `tasks/real_ticket_accept.py` | unpacks the agent's last commit, lays `files/` over it (so the agent's own edits to those tests do not count), links `node_modules`, runs the commands |
 
-**No answer in the copy.** The copy holds the files of `base` in one new commit, with no history, and its origin holds the same commit: no later commit, PR or test is reachable from it. Its `.nousfx/project.toml` keeps everything but `[check]`, which becomes the task's own suite so the gate can run it in time.
+**The app's clone.** The runner reads `base` and `merge` from a local clone with full history: the folder named in `~/.config/nousfx/evals/repos.json` (`{"yuyay": "~/Projects/Yuyay"}`), else a folder beside this repo with the same name in any case (`~/Projects/Yuyay`). The agent never sees it.
 
-**The answer in the harness is masked.** The harness under test is newer than every base, and these tickets changed the harness itself, so its installed hooks and skills would hold the merged code and tests. Before a replayed task's runs, the runner copies the version, puts every file that task's PR changed back as it was at the base, and syncs the eval home from that copy (`<state>/masked/<sha>-<task>`). So the harness each task runs with is the version under test minus that ticket's own change. Both versions in a comparison get the same mask, which holds only when both are newer than every task's merge: `run` refuses an older harness.
+**No answer in the copy.** The copy holds the files of `base` in one new commit, with no history, and its origin holds the same commit: no later commit, PR or test is reachable from it. Its `.nousfx/project.toml` keeps everything but `[check]`, which becomes the task's own check. `setup` (`npm ci`) runs in the copy before the agent starts, outside its sandbox (which has no network); a setup that fails or changes a tracked file stops the run.
 
-**What the agent cannot read.** For a replayed task the run also hides, from the shell and the file tools: this clone (later commits, the merged code, the hidden tests in `tasks/real/`), the eval's logs and results, the unmasked versions, other tasks' masked copies, and the history parts of its own (`evals`, `CHANGELOG.md`, `changelog.d`). Each run's transcript moves to its log folder when the run ends, so the next run of the same task cannot read it. `GH_*` and `GITHUB_*` variables are dropped.
+**What the agent cannot read.** For a replayed task the run hides, from the shell and the file tools: the app's clone, this clone (the hidden tests in `tasks/real/`), the eval's logs and results, every other unpacked harness version, and the parts of the version under test that hold tests or history (`evals`, `CHANGELOG.md`, `changelog.d`, `.git`). Each run's transcript moves to its log folder when the run ends, so the next run of the same task cannot read it. `GH_*` and `GITHUB_*` variables are dropped.
 
-**Selection rule.** Written before any scored run. A ticket is used when:
+**Selection rule.** Written before any scored run (rewritten on 2026-12-29 for app tickets, still before any). A ticket is used when:
 
-1. it is Done, labelled `size-S` or `size-M` and `env-none`, and not a Via ticket;
+1. it is Done, `env-none`, `size-S` or `size-M` or no size label (the security audit tickets have none), and in an app repo whose answer cannot be in the harness (not NousFX), with no Via ticket;
 2. it needs no quota-limited service (agy, Gemini, a local model, an emulator);
 3. its merged PR shows at least two review rounds with a fix after round 1;
 4. the tests its PR added fail on `base` and pass on `merge` (`RealTicketAccept`), with no timeout;
-5. every string, name, key and exit code its added tests check is in the prompt: the ticket text, or an "Interface notes" section added from the tests. A test that needs exact wording nobody could write (a hash of a rewritten doc line) is taken out of the accept, and a ticket whose tests contradict its own text is dropped;
-6. its suite runs in under 5 minutes, so the acceptance cap holds.
+5. every string, name, key and exit code its added tests check is in the prompt: the ticket text, or the "Interface notes" section. A ticket whose tests contradict its own text is dropped;
+6. its tests do not time the code (a test with a millisecond limit passes or fails with the machine's load);
+7. its tests run in under 5 minutes, so the acceptance cap holds.
 
-Dropped by the rule: NFX-154 (its tests contradict the ticket's "added lines" rule and read an internal key). Taken out: NFX-218's `test_review_loop_split.py` (it pins the sha256 of the merged `record.md` line).
+Screened: 12 Yuyay tickets passed rule 4. Not used: YUY-295 (rule 6: render-time limits of 8 ms and 2.5 ms), YUY-288 and YUY-290 (rule 1: size-XS), YUY-293 (a spare, not needed for 8: its added test is one changed line). Used: YUY-252, 253, 254, 263, 265, 286, 289, 292.
 
 **Calibration.** 5 runs per task on today's `main` (Cesar chose 5 over 3 on 2026-12-29: at about half passes, 3 runs cannot tell two versions apart). A task stays only if it passes 1 to 4 of 5; a task at 0/5 or 5/5 is dropped and listed below with the reason. The set is usable when at least half of it (and at least 4 tasks) stays.
 
 ```bash
 python3 -B scripts/harness_eval.py run --label calib --harness main --weekly-percent N --runs 5 \
-  --only nfx-120 nfx-71 nfx-94 nfx-198 nfx-208 nfx-218 nfx-222
+  --only yuy-252 yuy-253 yuy-254 yuy-263 yuy-265 yuy-286 yuy-289 yuy-292
 ```
 
 Calibration week: the week of 2027-01-04 (Cesar left the pick to the thread on 2026-12-29; NFX-356 and NFX-357 have no week yet and come after this set).
 
 Dropped after calibration: none yet.
 
-To check the task files without calling a model: `python3 -B scripts/test_harness_eval.py RepoTask RealTicketAccept`. Add `NOUSFX_EVAL_ACCEPT=1` to also run each ticket's tests on its base and merge commits (minutes).
+To check the task files without calling a model: `python3 -B scripts/test_harness_eval.py RepoTask RealTicketAccept`. Add `NOUSFX_EVAL_ACCEPT=1` to also run each ticket's tests on its base and merge commits (about 2 minutes; `npm ci` needs the network).
 
 ## Expected spread
 
@@ -95,7 +98,7 @@ Agent runs vary. Two runs of 3 per task count as **the same** when, for every ta
 
 For the replayed tickets, rule 1 is replaced: they are kept near half passes on purpose, so one task's passes swing by chance. Instead:
 
-5. the passes of all replayed tasks together differ by at most 25% of their runs (8 of 35 for 7 tasks at 5 runs), and never by less than 2.
+5. the passes of all replayed tasks together differ by at most 25% of their runs (10 of 40 for 8 tasks at 5 runs), and never by less than 2.
 
 `compare` lists only what goes beyond this. With 3 runs per task it catches big changes, not small ones: "no difference beyond the spread" does not prove two versions are equal. `--expect-same` exits 1 when two runs of the same version differ by more.
 

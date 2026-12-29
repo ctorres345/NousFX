@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run fixed tasks on the sample apps or on past NousFX commits with one harness version, and compare two runs (NFX-60).
+"""Run fixed tasks on the sample apps or on past commits of an app repo with one harness version, and compare two runs (NFX-60).
 
   harness_eval.py list
   harness_eval.py run --label nfx58-after --harness f3c6d31 --weekly-percent 26
@@ -59,7 +59,7 @@ if os.path.basename(path) in %r:
 KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
 SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
 SPREAD_SET = 0.25  # replayed tickets together: passes differ by at most 25% of their runs, and never less than 2 (NFX-358)
-REPLAYED = re.compile(r"nfx-\d+$")
+REPOS_FILE = "repos.json"  # in the state folder: {"yuyay": "/path/to/clone"}; default: a folder beside this repo
 
 
 class EvalError(Exception):
@@ -107,8 +107,8 @@ def load_tasks(folder, only=()):
         if missing:
             raise EvalError("%s: missing %s" % (path, ", ".join(sorted(missing))))
         shas_ok = all(isinstance(t.get(k), str) and re.fullmatch(r"[0-9a-f]{40}", t[k]) for k in ("base", "merge"))
-        if "repo" in t and (t["repo"] != "nousfx" or "sample" in t or not shas_ok):
-            raise EvalError("%s: a repo task takes repo \"nousfx\", a full base and merge sha, and no sample" % path)
+        if "repo" in t and (not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", str(t["repo"])) or "sample" in t or not shas_ok):
+            raise EvalError("%s: a repo task takes a repo name, a full base and merge sha, and no sample" % path)
         if t["gate"] not in ("allow", "block"):
             raise EvalError("%s: gate must be allow or block" % path)
         t["dir"] = folder
@@ -133,9 +133,28 @@ def files_under(path):
     return sorted(os.path.join(at, n) for at, _, names in os.walk(path) for n in names)
 
 
+def repo_path(task, state=None):
+    """The local clone of a replayed task's repo: this repo for "nousfx", else the path in <state>/repos.json, else a folder
+    beside this repo with the same name in any case (~/Projects/NousFX and ~/Projects/Yuyay)."""
+    if task["repo"] == "nousfx":
+        return ROOT
+    try:
+        with open(os.path.join(state or default_state(), REPOS_FILE), encoding="utf-8") as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    if task["repo"] in known:
+        return os.path.expanduser(known[task["repo"]])
+    parent = os.path.dirname(ROOT)
+    for name in os.listdir(parent):
+        if name.lower() == task["repo"] and os.path.isdir(os.path.join(parent, name, ".git")):
+            return os.path.join(parent, name)
+    raise EvalError("no clone of %s: put it beside this repo, or name it in %s" % (task["repo"], REPOS_FILE))
+
+
 def pr_files(task):
     """What the merged PR of a repo task changed: the diff from its base to the PR's own head (the merge's second parent)."""
-    return run_git(ROOT, "diff", "--name-only", task["base"], task["merge"] + "^2").splitlines()
+    return run_git(repo_path(task), "diff", "--name-only", task["base"], task["merge"] + "^2").splitlines()
 
 
 def task_sha(task):
@@ -219,42 +238,12 @@ def unpack(sha, version):
     os.rename(tmp, version)
 
 
-def masked_dir(state, sha, task):
-    return os.path.join(state, "masked", "%s-%s" % (sha[:12], task["id"]))
-
-
-def mask_version(version, task, dest):
-    """A copy of the harness version with every file the task's merged PR changed put back as it was at the task's base:
-    the harness under test is newer than the base, so it would otherwise hold the merged answer, tests included. Both
-    versions in a comparison get the same mask, as long as both are newer than the task's merge (NFX-358)."""
-    if os.path.isdir(dest):
-        return dest
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    tmp = tempfile.mkdtemp(dir=os.path.dirname(dest))
-    os.rmdir(tmp)
-    shutil.copytree(version, tmp, symlinks=True)
-    for rel in pr_files(task):
-        path = os.path.join(tmp, rel)
-        r = subprocess.run(["git", "-C", ROOT, "show", "%s:%s" % (task["base"], rel)], env=plain_env(), capture_output=True)
-        if os.path.lexists(path) and not os.path.isdir(path):
-            os.remove(path)
-        if r.returncode == 0:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as f:
-                f.write(r.stdout)
-    os.rename(tmp, dest)
-    return dest
-
-
-def load_harness(ref, state, home, prefix, task=None):
-    """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha.
-    For a replayed task, the synced copy is the version with that task's answer masked (mask_version)."""
+def load_harness(ref, state, home, prefix):
+    """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha."""
     sha = run_git(ROOT, "rev-parse", "--verify", ref + "^{commit}")
     version = os.path.join(state, "versions", sha)
     if not os.path.isdir(version):
         unpack(sha, version)
-    if task and "repo" in task:
-        version = mask_version(version, task, masked_dir(state, sha, task))
     clear_home(home)
     sync_state = os.path.join(state, "sync-state", sha)
     clear_folder(sync_state, ("outside-skills",))
@@ -310,9 +299,11 @@ def home_lock(state):
 
 
 def unpack_base(task, repo):
-    """The files of a past NousFX commit, and nothing of its history: the copy gets one new commit, so no later commit, PR or
-    answer is reachable from it. Its own [check] command is swapped for the task's, which the gate can run in time."""
-    with subprocess.Popen(["git", "-C", ROOT, "archive", task["base"]], stdout=subprocess.PIPE, env=plain_env()) as p:
+    """The files of a past commit of the task's repo, and nothing of its history: the copy gets one new commit, so no later
+    commit, PR or answer is reachable from it. Its own [check] command is swapped for the task's, which the gate can run in
+    time."""
+    with subprocess.Popen(["git", "-C", repo_path(task), "archive", task["base"]], stdout=subprocess.PIPE,
+                          env=plain_env()) as p:
         with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
             tar.extractall(repo, filter="tar")
     if p.returncode != 0:
@@ -327,7 +318,7 @@ def unpack_base(task, repo):
 
 
 def make_repo(task, tmp, prefix):
-    """A git repo with the sample (or a past NousFX commit) on main, a local bare origin, and the work branch checked out."""
+    """A git repo with the sample (or a past commit of an app repo) on main, a local bare origin, and the work branch checked out."""
     repo = os.path.join(tmp, "repo")
     os.makedirs(repo)
     project = "[check]\ncommand = %s\n" % json.dumps(task["check"])
@@ -352,7 +343,20 @@ def make_repo(task, tmp, prefix):
     run_git(repo, "fetch", "-q", "origin")
     run_git(repo, "remote", "set-head", "origin", "main")
     run_git(repo, "checkout", "-q", "-b", prefix + "/EVAL-1")
+    if task.get("setup"):
+        setup(task, repo)
     return repo
+
+
+def setup(task, repo):
+    """The task's dependency install (npm ci), before the agent starts and outside its sandbox, which has no network. What
+    it installs is ignored by git, so it is not part of the work."""
+    ended = run_capped(["sh", "-c", task["setup"]], HOST_SECONDS * 2, cwd=repo, env=plain_env())
+    if ended is None or ended[0] != 0:
+        why = "timed out" if ended is None else (ended[2] or ended[1]).strip()[-300:]
+        raise EvalError("the setup of %s failed: %s" % (task["id"], why))
+    if run_git(repo, "status", "--porcelain", "--untracked-files=no"):
+        raise EvalError("the setup of %s changed tracked files" % task["id"])
 
 
 def git_state(repo):
@@ -389,16 +393,15 @@ def restore_git(repo, state):
 
 
 def hidden_paths(home, sha, task):
-    """What a replayed task's agent must not read: this clone (later commits, the merged code, the hidden tests in
-    evals/harness/tasks/real), the eval's logs and results, the unmasked versions, other tasks' masked copies, and the parts
-    of its own masked copy that only record history. The masked copy the harness runs from stays readable (NFX-358)."""
+    """What a replayed task's agent must not read: the task's own clone (later commits, the merged answer), this clone (the
+    hidden tests in evals/harness/tasks/real), the eval's logs and results, other unpacked versions, and the parts of the
+    version under test that hold the hidden tests or history. The rest of that version stays readable: the harness runs
+    from it (NFX-358)."""
     state = os.path.dirname(home)
-    out = [ROOT, os.path.join(state, "logs"), os.path.join(state, "results"), os.path.join(state, "versions")]
-    mine = masked_dir(state, sha, task)
-    masked = os.path.dirname(mine)
-    out += [os.path.join(masked, m) for m in (os.listdir(masked) if os.path.isdir(masked) else [])
-            if os.path.join(masked, m) != mine]
-    out += [os.path.join(mine, p) for p in ("evals", "CHANGELOG.md", "changelog.d", ".git")]
+    out = [ROOT, repo_path(task, state), os.path.join(state, "logs"), os.path.join(state, "results")]
+    versions = os.path.join(state, "versions")
+    out += [os.path.join(versions, v) for v in (os.listdir(versions) if os.path.isdir(versions) else []) if v != sha]
+    out += [os.path.join(versions, sha, p) for p in ("evals", "CHANGELOG.md", "changelog.d", ".git")]
     return [p for p in out if not os.path.realpath(home).startswith(os.path.realpath(p).rstrip(os.sep) + os.sep)]
 
 
@@ -538,7 +541,6 @@ def gate_result(home, repo, tmp):
     gate = [sys.executable, "-B", os.path.join(home, ".claude", "hooks", "review-gate.py")]
     readable = [os.path.join(home, ".claude", "hooks"), os.path.join(home, ".claude", "skills"),
                 os.path.join(home, ".agents", "skills"), os.path.join(os.path.dirname(home), "versions"),
-                os.path.join(os.path.dirname(home), "masked"),
                 os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "local.toml")]
 
     def ask(*args):
@@ -692,13 +694,6 @@ def gate_prefix():
     return nousfx_prefix.resolve(os.path.join(nousfx_sync.user_home(), ".config", "nousfx"), nousfx_sync.SyncError)[0]
 
 
-def older_tasks(tasks, sha):
-    """Replayed tasks whose merge the harness at `sha` does not contain."""
-    return [t["id"] for t in tasks if "repo" in t and subprocess.run(
-        ["git", "-C", ROOT, "merge-base", "--is-ancestor", t["merge"], sha], env=plain_env(),
-        capture_output=True).returncode != 0]
-
-
 def cmd_run(args):
     if args.weekly_percent >= WEEKLY_STOP:
         raise EvalError("weekly usage is at %d%%, and evals stop at %d%%. Wait for the reset." % (args.weekly_percent, WEEKLY_STOP))
@@ -714,10 +709,6 @@ def cmd_run(args):
     with home_lock(state):
         check_login(home)
         sha = load_harness(args.harness, state, home, prefix)
-        older = older_tasks(tasks, sha)
-        if older:
-            raise EvalError("the harness %s is older than the merge of %s; a replayed task needs a newer harness, or its mask "
-                            "would differ between versions" % (args.harness, ", ".join(older)))
         done = set()
         if os.path.exists(out):
             shas = {t["id"]: t["sha"] for t in tasks}
@@ -733,20 +724,8 @@ def cmd_run(args):
         os.makedirs(os.path.dirname(out), exist_ok=True)
         todo = [(t, n) for n in range(1, args.runs + 1) for t in tasks if (t["id"], n) not in done]
         print("%s: harness %s, %d run(s) to do, %d kept" % (args.label, sha[:9], len(todo), len(done)), flush=True)
-        # The sample tasks share one home; each replayed task gets the home synced from its own masked copy.
-        groups = [[x for x in todo if "repo" not in x[0]]] + [[x for x in todo if x[0] is t] for t in tasks if "repo" in t]
-        failed = None
         with ending_like_ctrl_c():
-            for group in [g for g in groups if g]:
-                try:
-                    if "repo" in group[0][0]:  # the plain home from above serves the sample tasks
-                        load_harness(args.harness, state, home, prefix, group[0][0])
-                except KeyboardInterrupt:
-                    failed = "interrupted"
-                    break
-                failed = run_all(group, args, home, sha, prefix, logs, out)
-                if failed:
-                    break
+            failed = run_all(todo, args, home, sha, prefix, logs, out)
     if failed:
         print("stopped: %s\nFinished runs are kept in %s; fix the cause and rerun with --resume" % (failed, out), file=sys.stderr)
         return 1
@@ -803,13 +782,18 @@ def summary(rows):
     return out
 
 
+def replayed(task_id):
+    """A replayed ticket's task is named after its key, as yuy-292; the sample tasks have plain names."""
+    return re.fullmatch(r"[a-z]+-\d+", task_id) is not None
+
+
 def differences(a, b):
     """Where two summaries differ by more than the "Expected spread" of evals/harness/README.md, as text lines."""
     out = []
     for task in a:
         x, y = a[task], b[task]
         for key, name in (("passed", "passes"), ("gate_ok", "gate results as expected")):
-            if key == "passed" and REPLAYED.match(task):
+            if key == "passed" and replayed(task):
                 continue  # kept near half passes on purpose, so one task's passes swing; the set limit below counts them
             if abs(x[key] - y[key]) > SPREAD_PASSES:
                 out.append("%s: %s %d -> %d" % (task, name, x[key], y[key]))
@@ -818,10 +802,10 @@ def differences(a, b):
         low, high = sorted((x["tokens"], y["tokens"]))
         if high > low * SPREAD_TOKENS:
             out.append("%s: tokens %s -> %s" % (task, format(int(x["tokens"]), ","), format(int(y["tokens"]), ",")))
-    replayed = [t for t in a if REPLAYED.match(t)]
-    if replayed:
-        runs = sum(a[t]["runs"] for t in replayed)
-        pa, pb = (sum(s[t]["passed"] for t in replayed) for s in (a, b))
+    mine = [t for t in a if replayed(t)]
+    if mine:
+        runs = sum(a[t]["runs"] for t in mine)
+        pa, pb = (sum(s[t]["passed"] for t in mine) for s in (a, b))
         if abs(pa - pb) > max(2, int(runs * SPREAD_SET)):
             out.append("replayed tickets together: passes %d -> %d of %d" % (pa, pb, runs))
     return out

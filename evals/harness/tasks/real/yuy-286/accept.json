@@ -1,0 +1,8 @@
+{
+  "commands": [
+    "npx vitest run aplica/src/changeKey.test.ts aplica/src/pending.test.ts"
+  ],
+  "link": [
+    "node_modules"
+  ]
+}

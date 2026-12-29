@@ -1,6 +1,0 @@
-{
-  "commands": [
-    "python3 -B claude/hooks/test_review_gate.py",
-    "python3 -B claude/hooks/test_review_gate_via.py"
-  ]
-}

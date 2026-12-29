@@ -1,0 +1,8 @@
+{
+  "commands": [
+    "npx vitest run aplica/src/aplica.test.ts src/data/prerender.test.ts src/navigation.test.ts"
+  ],
+  "link": [
+    "node_modules"
+  ]
+}
