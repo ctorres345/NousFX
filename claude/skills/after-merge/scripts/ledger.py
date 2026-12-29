@@ -22,7 +22,8 @@ Where each value comes from:
   branch are decoded, and only files written since the first commit (or 30 days before the merge when the PR has
   no commit dates), and only lines stamped from a day before the first commit to the merge, so a second PR on the
   same branch does not count the first one's work. A reply split over several lines counts once, and so does a
-  Gemini call. Cost uses the same list prices as
+  Gemini call. A subagent line that names another branch is skipped even in a session that touched this one, so
+  a subagent run in its own worktree (another branch) is not counted. Cost uses the same list prices as
   scripts/usage-report.py (a copy, since each script ships alone; test_ledger.py checks they match; cache writes
   at 1.25x input): on a subscription plan it is a relative weight, not a bill.
 - The report folder rules (root, project, dated folders, corrections) come from review-loop's session_report.py.

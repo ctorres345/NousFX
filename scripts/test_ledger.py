@@ -21,7 +21,9 @@ ROOT = os.path.dirname(HERE)
 SCRIPT = os.path.join(ROOT, "claude", "skills", "after-merge", "scripts", "ledger.py")
 SKILL = os.path.join(ROOT, "claude", "skills", "after-merge", "SKILL.md")
 BRANCH = "cesar/NFX-359"
-TODAY = datetime.date.today()
+NOW = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+FIRST, MERGED = NOW - datetime.timedelta(hours=3), NOW + datetime.timedelta(minutes=-30)
+TODAY = MERGED.date()
 
 
 def load(path, name):
@@ -38,10 +40,11 @@ def checkout_project():
 
 
 def pr_json(number=401, branch=BRANCH, body="Review-Gate: x\nReview-Tier: 2 (hooks)\n", merged=None):
-    merged = merged or "%sT15:30:00Z" % TODAY.isoformat()
-    first = "%sT13:00:00Z" % TODAY.isoformat()
-    return {"number": number, "state": "MERGED", "mergedAt": merged, "headRefName": branch, "body": body,
-            "commits": [{"authoredDate": first, "committedDate": "%sT14:00:00Z" % TODAY.isoformat()}]}
+    def stamp(t):
+        return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"number": number, "state": "MERGED", "mergedAt": merged or stamp(MERGED), "headRefName": branch,
+            "body": body, "commits": [{"authoredDate": stamp(FIRST),
+                                       "committedDate": stamp(FIRST + datetime.timedelta(hours=1))}]}
 
 
 def assistant(model, usage, msg_id, branch=BRANCH, tools=()):
@@ -139,6 +142,25 @@ class Add(Base):
         rows = self.rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["tier"], rows[0]["size"]), ("3", "L"))
+
+    def test_a_held_lock_makes_add_wait(self):
+        mod = load(SCRIPT, "ledger")
+        os.makedirs(self.project_dir)
+        path = os.path.join(self.tmp, "pr.json")
+        with open(path, "w") as f:
+            json.dump(pr_json(), f)
+        with mod.Lock(self.ledger):
+            proc = subprocess.Popen([sys.executable, "-B", SCRIPT, "add", "--pr", "401", "--pr-json", path],
+                                    cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            self.assertIsNone(proc.poll(), "add finished while another run held the lock")
+            self.assertFalse(os.path.exists(self.ledger))
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual([r["pr"] for r in self.rows()], ["401"])
 
     def test_another_pr_adds_a_row(self):
         self.add()
@@ -239,25 +261,6 @@ class Transcripts(Base):
         self.write_jsonl(os.path.join(self.transcripts, "p", "s.jsonl"), [line])
         self.write_jsonl(os.path.join(self.transcripts, "p", "s2.jsonl"), [line])
         self.assertEqual(self.facts()["gemini_calls"], "1")
-
-    def test_a_held_lock_makes_add_wait(self):
-        mod = load(SCRIPT, "ledger")
-        os.makedirs(self.project_dir)
-        path = os.path.join(self.tmp, "pr.json")
-        with open(path, "w") as f:
-            json.dump(pr_json(), f)
-        with mod.Lock(self.ledger):
-            proc = subprocess.Popen([sys.executable, "-B", SCRIPT, "add", "--pr", "401", "--pr-json", path],
-                                    cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                pass
-            self.assertIsNone(proc.poll(), "add finished while another run held the lock")
-            self.assertFalse(os.path.exists(self.ledger))
-        out, err = proc.communicate(timeout=30)
-        self.assertEqual(proc.returncode, 0, err)
-        self.assertEqual([r["pr"] for r in self.rows()], ["401"])
 
 
 class NoTranscript(Base):
