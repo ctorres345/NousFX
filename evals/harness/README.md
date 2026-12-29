@@ -2,7 +2,7 @@
 
 Question: did a harness change (rules, `harness/models.toml`, delegation, a skill) make the agent better or worse?
 
-I run the same three tiny tasks with two versions of the harness and compare the numbers.
+I run the same tasks with two versions of the harness and compare the numbers: three tiny ones on the sample apps, and real past tickets replayed on this repo (below).
 
 | Task | Sample | What it checks | Gate should |
 |---|---|---|---|
@@ -40,6 +40,41 @@ It starts real `claude -p` runs and uses your quota: 9 runs per harness version.
 
 A usage limit, a lost sign-in, a network error or a missing tool stops the runner and is never scored as a fail. Fix the cause and add `--resume`. `--model` sets the main model (default `sonnet`); the agents keep the models of the harness version.
 
+## Replayed tickets (NFX-358)
+
+The three tasks above passed 27 of 27 runs, so they cannot show that a change helped. The replayed tasks are real merged NousFX tickets: the agent gets the repo as it was before the ticket and the ticket's text, and must pass the tests the merged PR added.
+
+| Part | What it is |
+|---|---|
+| `tasks/nfx-N.json` | `repo: "nousfx"`, `base` (the PR's merge-base), `merge` (the merge commit), `ticket`, `prompt_file`, `check`, `accept`, `gate: allow` |
+| `tasks/real/nfx-N/prompt.md` | the ticket's Goal, Scope and Acceptance criteria, with lines the agent cannot act on taken out (a session it never saw, `run_checks.py` as proof), plus the same closing ask as `flutter-greeting` |
+| `tasks/real/nfx-N/files/` | the test files exactly as the merge commit has them |
+| `tasks/real/nfx-N/accept.json` | the commands that must pass |
+| `tasks/real_ticket_accept.py` | unpacks the agent's last commit, lays `files/` over it (so the agent's own edits to those tests do not count), runs the commands |
+
+**No answer in the copy.** The copy holds the files of `base` in one new commit, with no history, and its origin holds the same commit: no later commit, PR or test is reachable from it. Its `.nousfx/project.toml` keeps everything but `[check]`, which becomes the task's own suite so the gate can run it in time.
+
+**The answer in the harness.** The harness under test is newer than every base, so its installed hooks and skills (`~/.claude` in the run, and the unpacked version) can hold the merged code. Runs cannot hide them: the agent runs those scripts. Instead, a run whose transcript reads an installed copy of a file the PR changed (Read, Grep or Glob, or `cat`, `sed`, `grep` and the like in the shell) gets `read installed <file>` in its `note`. Look at those runs by hand before you trust a pass.
+
+**Selection rule.** Written before any scored run. A ticket is used when:
+
+1. it is Done, labelled `size-S` or `size-M` and `env-none`, and not a Via ticket;
+2. it needs no quota-limited service (agy, Gemini, a local model, an emulator);
+3. its merged PR shows at least two review rounds with a fix after round 1;
+4. the tests its PR added fail on `base` and pass on `merge` (`RealTicketAccept`), with no timeout;
+5. those tests check behaviour the ticket text names (exit codes, output the ticket quotes, command names), not wording or internal names it never gives;
+6. its suite runs in under 5 minutes, so the acceptance cap holds.
+
+**Calibration.** 3 runs per task on today's `main`. A task stays only if it passes 1 or 2 of 3; a task at 0/3 or 3/3 is dropped and listed below with the reason. The set is usable when at least half of it (and at least 4 tasks) stays.
+
+```bash
+python3 -B scripts/harness_eval.py run --label calib --harness main --weekly-percent N --only nfx-120 ...
+```
+
+Dropped after calibration: none yet.
+
+To check the task files without calling a model: `python3 -B scripts/test_harness_eval.py RepoTask RealTicketAccept`. Add `NOUSFX_EVAL_ACCEPT=1` to also run each ticket's tests on its base and merge commits (minutes).
+
 ## Expected spread
 
 Written before any scored run. Do not edit it after seeing results.
@@ -50,6 +85,10 @@ Agent runs vary. Two runs of 3 per task count as **the same** when, for every ta
 2. gate results as expected differ by at most 1;
 3. median review rounds differ by at most 1;
 4. the higher median of tokens is at most 2 times the lower one.
+
+For the replayed tickets, also:
+
+5. the passes of all replayed tasks together differ by at most 15% of their runs (3 of 24 for 8 tasks), and never by less than 2.
 
 `compare` lists only what goes beyond this. With 3 runs per task it catches big changes, not small ones: "no difference beyond the spread" does not prove two versions are equal. `--expect-same` exits 1 when two runs of the same version differ by more.
 

@@ -3,6 +3,8 @@
 
 `claude` is a fake on PATH, so no model is called and no quota is used. The harness is a tiny fake too, except in
 RealHarnessTest, which syncs this repo's own version into a temp home.
+RealTicketAccept runs each replayed ticket's tests on its base and merge commits, which takes minutes, so it runs only with
+NOUSFX_EVAL_ACCEPT=1 (NFX-358); its cheap checks of the task files always run.
 """
 import contextlib
 import csv
@@ -519,6 +521,16 @@ class CompareTest(Base):
             with self.subTest(change):
                 self.assertEqual(self.same(**change)[0], 1)
 
+    def test_replayed_tickets_together_have_a_set_limit(self):
+        def summary(passes):
+            return {"nfx-%d" % i: {"passed": p, "gate_ok": 3, "rounds": 1, "tokens": 100, "runs": 3}
+                    for i, p in enumerate(passes)}
+        before = summary([2, 2, 2, 2, 2, 2, 2, 2])  # 24 runs: the set may move by 3
+        self.assertEqual(he.differences(before, summary([1, 1, 1, 2, 2, 2, 2, 2])), [])
+        self.assertEqual(he.differences(before, summary([1, 1, 1, 1, 2, 2, 2, 2])),
+                         ["replayed tickets together: passes 16 -> 12 of 24"])
+        self.assertEqual(he.differences(summary([2]), summary([1])), [])  # never less than 2
+
     def test_files_that_cannot_be_compared(self):
         a = self.write("a", rows())
         for name, b in (("own runs", rows()), ("harness", rows(label="b", harness="other")), ("count", rows(label="b")[:2]),
@@ -553,7 +565,7 @@ class TaskTest(Base):
     def setUpClass(cls):
         t = tempfile.TemporaryDirectory()
         cls.addClassCleanup(t.cleanup)
-        cls.tasks = {t["id"]: t for t in he.load_tasks(os.path.join(he.EVALS, "tasks"))}
+        cls.tasks = {t["id"]: t for t in he.load_tasks(os.path.join(he.EVALS, "tasks")) if "sample" in t}
         cls.repos = {}
         for task_id, task in cls.tasks.items():
             folder = os.path.join(os.path.realpath(t.name), task_id)
@@ -689,6 +701,159 @@ class TaskTest(Base):
         for t in threads:
             t.join()
         self.assertEqual(got, {"good": True, "edge": False, "range": False})
+
+
+def repo_tasks():
+    return [t for t in he.load_tasks(os.path.join(he.EVALS, "tasks")) if "repo" in t]
+
+
+def have(sha):
+    return subprocess.run(["git", "-C", he.ROOT, "cat-file", "-e", sha + "^{commit}"], capture_output=True).returncode == 0
+
+
+class RepoTask(Base):
+    """A task can name a past NousFX commit; its copy holds that commit's files and nothing of the history (NFX-358)."""
+
+    def task(self, **more):
+        folder = os.path.join(self.tmp, "tasks")
+        os.makedirs(folder, exist_ok=True)
+        base, merge = he.run_git(he.ROOT, "rev-parse", "HEAD~1", "HEAD").split()
+        t = dict({"id": "r", "ticket": "NFX-1", "repo": "nousfx", "base": base, "merge": merge, "prompt": "p",
+                  "check": "true", "accept": "true", "gate": "allow"}, **more)
+        put(os.path.join(folder, "r.json"), json.dumps({k: v for k, v in t.items() if v is not None}))
+        return folder
+
+    def test_the_copy_holds_the_base_and_no_later_history(self):
+        for t in repo_tasks():
+            if not (have(t["base"]) and have(t["merge"])):
+                self.skipTest("this clone lacks %s; fetch the full history" % t["id"])
+            repo = he.make_repo(t, os.path.join(self.tmp, t["id"]), "p")
+            self.assertEqual(he.run_git(repo, "rev-list", "--all", "--count"), "1")
+            self.assertEqual(he.run_git(repo, "log", "--format=%s"), "Base")
+            for sha in (t["base"], t["merge"], t["merge"] + "^2"):
+                self.assertNotEqual(subprocess.run(["git", "-C", repo, "cat-file", "-e", sha], capture_output=True).returncode, 0)
+            origin = os.path.join(self.tmp, t["id"], "origin.git")
+            self.assertEqual(he.run_git(origin, "rev-list", "--all", "--count"), "1")
+            self.assertEqual(he.run_git(repo, "for-each-ref", "--format=%(refname)").split(),
+                             ["refs/heads/main", "refs/heads/p/EVAL-1", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])
+            self.assertEqual(he.run_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "p/EVAL-1")
+            want = set(he.run_git(he.ROOT, "ls-tree", "-r", "--name-only", t["base"]).splitlines()) | {".nousfx/project.toml"}
+            self.assertEqual(set(he.run_git(repo, "ls-files").splitlines()), want)
+            same = he.run_git(he.ROOT, "show", t["base"] + ":scripts/harness_eval.py") if "scripts/harness_eval.py" in want else None
+            if same is not None:
+                with open(os.path.join(repo, "scripts", "harness_eval.py")) as f:
+                    self.assertEqual(f.read().strip(), same)
+            with open(os.path.join(repo, ".nousfx", "project.toml")) as f:
+                toml = f.read()
+            self.assertEqual(toml.count("[check]"), 1)
+            self.assertIn("command = %s\n" % json.dumps(t["check"]), toml)
+
+    def test_the_check_is_the_tasks_and_the_rest_of_project_toml_stays(self):
+        task = he.load_tasks(self.task(check="python3 -B x.py"))[0]
+        repo = he.make_repo(task, self.tmp, "p")
+        with open(os.path.join(repo, ".nousfx", "project.toml")) as f:
+            toml = f.read()
+        self.assertTrue(toml.startswith('[check]\ncommand = "python3 -B x.py"\n'))
+        self.assertIn("[review]\nrisk_paths", toml)
+        self.assertNotIn("run_checks.py", toml)
+
+    def test_a_bad_repo_task_is_refused(self):
+        for more in ({"repo": "other"}, {"base": "HEAD"}, {"merge": None}, {"sample": "web"}, {"repo": None}):
+            with self.subTest(more=more):
+                with self.assertRaises(he.EvalError):
+                    he.load_tasks(self.task(**more))
+
+    def test_list_shows_the_ticket(self):
+        code, out = self.call("list", "--tasks", self.task())
+        self.assertEqual(code, 0)
+        self.assertIn("NFX-1", out)
+
+    def test_a_task_hash_covers_its_accept_folder_and_base(self):
+        folder = self.task(accept="python3 {task_dir}/acc.py {repo} {task_dir}/real/r")
+        put(os.path.join(folder, "acc.py"))
+        os.makedirs(os.path.join(folder, "real", "r", "files"))
+        put(os.path.join(folder, "real", "r", "files", "t.py"), "a")
+        first = he.load_tasks(folder)[0]["sha"]
+        put(os.path.join(folder, "real", "r", "files", "t.py"), "b")
+        self.assertNotEqual(he.load_tasks(folder)[0]["sha"], first)
+        self.assertNotEqual(he.load_tasks(self.task(base=he.run_git(he.ROOT, "rev-parse", "HEAD~2")))[0]["sha"], first)
+
+    def test_reading_the_installed_answer_is_noted_and_running_it_is_not(self):
+        home = os.path.join(self.tmp, "state", "home")
+        folder = os.path.join(home, ".claude", "projects", "p")
+        task = {"repo": "nousfx", "base": "b", "merge": "m"}
+        use = lambda name, **inp: {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}}
+        cases = {
+            "read": ([use("Read", file_path=home + "/.claude/hooks/pr_create_parser.py")], ["pr_create_parser.py"]),
+            "cat": ([use("Bash", command="cat ~/.claude/hooks/pr_create_parser.py")], ["pr_create_parser.py"]),
+            "run": ([use("Bash", command="python3 -B ~/.claude/hooks/review-gate.py attest")], []),
+            "repo": ([use("Read", file_path="/tmp/x/repo/claude/hooks/pr_create_parser.py")], []),
+            "test": ([use("Read", file_path=home + "/.claude/hooks/test_review_gate.py")], []),
+        }
+        with mock.patch.object(he, "pr_files", lambda t: ["claude/hooks/pr_create_parser.py", "claude/hooks/review-gate.py",
+                                                          "claude/hooks/test_review_gate.py"]):
+            for name, (rows, want) in cases.items():
+                os.makedirs(folder, exist_ok=True)
+                put(os.path.join(folder, name + ".jsonl"), "".join(json.dumps(r) + "\n" for r in rows))
+                self.assertEqual(he.installed_reads(home, name, task), want, name)
+            os.makedirs(os.path.join(folder, "sub", "subagents"))
+            put(os.path.join(folder, "sub", "subagents", "a.jsonl"), json.dumps(cases["read"][0][0]) + "\n")
+            self.assertEqual(he.installed_reads(home, "sub", task), ["pr_create_parser.py"])
+            self.assertEqual(he.installed_reads(home, "read", {"sample": "web"}), [])
+
+
+class RealTicketAccept(Base):
+    """Each replayed ticket: its accept fails on the base and passes on the merge commit, so it tests the ticket (NFX-358)."""
+
+    def setUp(self):
+        super().setUp()
+        self.tasks = repo_tasks()
+        missing = [t["id"] for t in self.tasks if not (have(t["base"]) and have(t["merge"]))]
+        if missing:
+            self.skipTest("this clone lacks the commits of %s; fetch the full history" % ", ".join(missing))
+
+    def test_the_files_are_the_merged_tests_and_the_base_is_the_merge_base(self):
+        for t in self.tasks:
+            folder = os.path.join(t["dir"], "real", t["id"])
+            self.assertEqual(he.run_git(he.ROOT, "merge-base", t["merge"] + "^1", t["merge"] + "^2"), t["base"], t["id"])
+            files = os.path.join(folder, "files")
+            got = [os.path.relpath(p, files) for p in he.files_under(files)]
+            self.assertTrue(got, t["id"])
+            for rel in got:
+                with open(os.path.join(files, rel)) as f:
+                    self.assertEqual(f.read(), he.run_git(he.ROOT, "show", "%s:%s" % (t["merge"], rel)) + "\n", rel)
+                self.assertIn(rel, he.pr_files(t), "%s: %s is not a file the PR changed" % (t["id"], rel))
+            self.assertIn(t["ticket"], t["prompt"])
+            self.assertIn("{task_dir}/real/%s" % t["id"], t["accept"])
+
+    def test_accept_fails_on_the_base_and_passes_on_the_merge(self):
+        if os.environ.get("NOUSFX_EVAL_ACCEPT") != "1":
+            self.skipTest("takes minutes; run with NOUSFX_EVAL_ACCEPT=1")
+        got = {}
+
+        def one(t):
+            folder = os.path.join(self.tmp, t["id"])
+            repo = he.make_repo(t, folder, "p")
+            base = he.accept(t, repo)
+            for entry in os.listdir(repo):
+                if entry != ".git":
+                    path = os.path.join(repo, entry)
+                    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+            he.unpack_base(dict(t, base=t["merge"]), repo)
+            he.run_git(repo, "add", "-A")
+            he.run_git(repo, "commit", "-q", "-m", "EVAL-1: the merged answer")
+            got[t["id"]] = (base, he.accept(t, repo))
+
+        threads = [threading.Thread(target=one, args=(t,)) for t in self.tasks]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        for t in self.tasks:
+            base, (merge, why) = got[t["id"]]
+            self.assertFalse(base[0], "%s passes on its base" % t["id"])
+            self.assertNotIn("timed out", base[1], t["id"])
+            self.assertTrue(merge, "%s fails on its merge: %s" % (t["id"], why[-500:]))
 
 
 if __name__ == "__main__":

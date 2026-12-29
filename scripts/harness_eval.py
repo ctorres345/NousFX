@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run fixed tasks on the sample apps with one harness version, and compare two runs (NFX-60).
+"""Run fixed tasks on the sample apps or on past NousFX commits with one harness version, and compare two runs (NFX-60).
 
   harness_eval.py list
   harness_eval.py run --label nfx58-after --harness f3c6d31 --weekly-percent 26
@@ -58,6 +58,8 @@ if os.path.basename(path) in %r:
 """
 KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
 SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
+SPREAD_SET = 0.15  # replayed tickets together: passes differ by at most 15% of their runs, and never less than 2 (NFX-358)
+REPLAYED = re.compile(r"nfx-\d+$")
 
 
 class EvalError(Exception):
@@ -91,9 +93,17 @@ def load_tasks(folder, only=()):
     for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
         with open(path, encoding="utf-8") as f:
             t = json.load(f)
-        missing = {"id", "sample", "prompt", "check", "accept", "gate"} - set(t)
+        if "prompt_file" in t and "prompt" not in t:
+            with open(os.path.join(folder, t["prompt_file"]), encoding="utf-8") as f:
+                t["prompt"] = f.read().strip()
+        missing = {"id", "prompt", "check", "accept", "gate"} - set(t)
+        if "sample" not in t:
+            missing |= {"repo", "base", "merge"} - set(t) if "repo" in t else {"sample (or repo, base and merge)"}
         if missing:
             raise EvalError("%s: missing %s" % (path, ", ".join(sorted(missing))))
+        if "repo" in t and (t["repo"] != "nousfx" or "sample" in t
+                            or not all(re.fullmatch(r"[0-9a-f]{40}", t.get(k, "")) for k in ("base", "merge"))):
+            raise EvalError("%s: a repo task takes repo \"nousfx\", a full base and merge sha, and no sample" % path)
         if t["gate"] not in ("allow", "block"):
             raise EvalError("%s: gate must be allow or block" % path)
         t["dir"] = folder
@@ -108,13 +118,26 @@ def load_tasks(folder, only=()):
 
 
 def sample_files(task):
-    return run_git(ROOT, "ls-files", "samples/" + task["sample"]).splitlines()
+    return run_git(ROOT, "ls-files", "samples/" + task["sample"]).splitlines() if "sample" in task else []
+
+
+def files_under(path):
+    """A file, or every file in a folder, in a fixed order."""
+    if not os.path.isdir(path):
+        return [path]
+    return sorted(os.path.join(at, n) for at, _, names in os.walk(path) for n in names)
+
+
+def pr_files(task):
+    """What the merged PR of a repo task changed: the diff from its base to the PR's own head (the merge's second parent)."""
+    return run_git(ROOT, "diff", "--name-only", task["base"], task["merge"] + "^2").splitlines()
 
 
 def task_sha(task):
     """Hash of all that defines the task: its text, its acceptance script and its sample. Two runs compare only when equal."""
     h = hashlib.sha256(json.dumps({k: v for k, v in task.items() if k not in ("dir", "sha")}, sort_keys=True).encode())
-    paths = [os.path.join(task["dir"], os.path.basename(w)) for w in shlex.split(task["accept"]) if "{task_dir}" in w]
+    paths = [p for w in shlex.split(task["accept"]) if "{task_dir}" in w
+             for p in files_under(w.replace("{task_dir}", task["dir"]))]
     paths += [os.path.join(ROOT, p) for p in sample_files(task)]
     for p in paths:
         with open(p, "rb") as f:
@@ -251,24 +274,44 @@ def home_lock(state):
         yield
 
 
+def unpack_base(task, repo):
+    """The files of a past NousFX commit, and nothing of its history: the copy gets one new commit, so no later commit, PR or
+    answer is reachable from it. Its own [check] command is swapped for the task's, which the gate can run in time."""
+    with subprocess.Popen(["git", "-C", ROOT, "archive", task["base"]], stdout=subprocess.PIPE, env=plain_env()) as p:
+        with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+            tar.extractall(repo, filter="tar")
+    if p.returncode != 0:
+        raise EvalError("git archive of %s failed; a repo task needs the full history of this clone" % task["base"][:9])
+    path = os.path.join(repo, ".nousfx", "project.toml")
+    text = ""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    rest = re.sub(r"(?ms)^\[check\]\n.*?(?=^\[|\Z)", "", text)
+    return "[check]\ncommand = %s\n\n%s" % (json.dumps(task["check"]), rest.lstrip())
+
+
 def make_repo(task, tmp, prefix):
-    """A git repo with the sample on main, a local bare origin, and the work branch checked out."""
+    """A git repo with the sample (or a past NousFX commit) on main, a local bare origin, and the work branch checked out."""
     repo = os.path.join(tmp, "repo")
     os.makedirs(repo)
+    project = "[check]\ncommand = %s\n" % json.dumps(task["check"])
+    if "repo" in task:
+        project = unpack_base(task, repo)
     for rel in sample_files(task):
         dest = os.path.join(repo, os.path.relpath(rel, "samples/" + task["sample"]))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copy2(os.path.join(ROOT, rel), dest)
-    os.makedirs(os.path.join(repo, ".nousfx"))
+    os.makedirs(os.path.join(repo, ".nousfx"), exist_ok=True)
     with open(os.path.join(repo, ".nousfx", "project.toml"), "w", encoding="utf-8") as f:
-        f.write("[check]\ncommand = %s\n" % json.dumps(task["check"]))
+        f.write(project)
     origin = os.path.join(tmp, "origin.git")
     run_git(tmp, "init", "-q", "--bare", "-b", "main", origin)
     run_git(repo, "init", "-q", "-b", "main")
     for key, value in (("user.name", "Eval"), ("user.email", "eval@example.com"), ("commit.gpgsign", "false")):
         run_git(repo, "config", key, value)
-    run_git(repo, "add", "-A")
-    run_git(repo, "commit", "-q", "-m", "Sample")
+    run_git(repo, "add", "-A", *(["--force"] if "repo" in task else []))  # a past commit can track a file it ignores
+    run_git(repo, "commit", "-q", "-m", "Base" if "repo" in task else "Sample")
     run_git(repo, "remote", "add", "origin", origin)
     run_git(repo, "push", "-q", "origin", "main")
     run_git(repo, "fetch", "-q", "origin")
@@ -429,6 +472,36 @@ def review_rounds(home, session):
     return sum(len(ids) == 1 for ids in calls.values())
 
 
+READ_WORDS = re.compile(r"(^|[\s|;&(])(cat|head|tail|less|more|sed|awk|grep|rg|diff|cmp|cp|view|bat|nl|strings|xxd|od)\b")
+
+
+def installed_reads(home, session, task):
+    """Files of the merged answer that the agent may have read from the harness under test, which holds that answer when it is
+    newer than the task's base: Read, Grep or Glob on such a path, or a shell command that names one with a reading tool.
+    Running a harness script is not reading it. A heuristic, written to the note for a person to look at; it is not a score."""
+    if "repo" not in task or not session:
+        return []
+    names = {os.path.basename(p) for p in pr_files(task) if not os.path.basename(p).startswith("test_")}
+    roots = (home, os.path.join(os.path.dirname(home), "versions"), "~/.claude", "~/.agents", "$HOME/.claude", "$HOME/.agents")
+    found = set()
+    paths = glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", session + ".jsonl"))
+    paths += glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", session, "**", "*.jsonl"), recursive=True)
+    for path in paths:
+        for row in review_replay._read_jsonl(path):
+            if row.get("type") != "assistant":
+                continue
+            for b in review_replay._blocks(row):
+                if b.get("type") != "tool_use":
+                    continue
+                text = json.dumps(b.get("input") or {})
+                if not any(r in text for r in roots):
+                    continue
+                reading = b.get("name") in ("Read", "Grep", "Glob") or (
+                    b.get("name") == "Bash" and READ_WORDS.search(str((b.get("input") or {}).get("command", ""))))
+                found.update(n for n in names if reading and n in text)
+    return sorted(found)
+
+
 def gate_result(home, repo, tmp):
     """allow or block: what the version's own gate says to a PR whose body holds the lines `attest` prints. It is contained,
     since `attest` can run the project's check command. The skills in the home are links into the unpacked versions, so it may
@@ -555,6 +628,7 @@ def run_task(task, n, args, home, sha, prefix, logs):
         usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
         session = data.get("session_id", "")
         rounds = "" if note == "timeout" else review_rounds(home, session)
+        leaked = installed_reads(home, session, task)
         tokens = sum(u.get(k, 0) for u in usage for k in TOKEN_KEYS)
         if not tokens and note != "timeout":
             raise EvalError("claude reported no token usage for %s" % task["id"])
@@ -566,7 +640,8 @@ def run_task(task, n, args, home, sha, prefix, logs):
             "output_tokens": sum(u.get("outputTokens", 0) for u in usage) or "",
             "cost_usd": "" if data.get("total_cost_usd") is None else "%.4f" % data["total_cost_usd"],
             "seconds": seconds, "claude_version": args.claude_version, "session_id": session,
-            "note": note or ("" if ok else (why or "acceptance failed").splitlines()[-1][:120])}
+            "note": "; ".join(x for x in (note or ("" if ok else (why or "acceptance failed").splitlines()[-1][:120]),
+                                          "read installed " + ", ".join(leaked) if leaked else "") if x)}
 
 
 def read_csv(path):
@@ -688,6 +763,12 @@ def differences(a, b):
         low, high = sorted((x["tokens"], y["tokens"]))
         if high > low * SPREAD_TOKENS:
             out.append("%s: tokens %s -> %s" % (task, format(int(x["tokens"]), ","), format(int(y["tokens"]), ",")))
+    replayed = [t for t in a if REPLAYED.match(t)]
+    if replayed:
+        runs = sum(a[t]["runs"] for t in replayed)
+        pa, pb = (sum(s[t]["passed"] for t in replayed) for s in (a, b))
+        if abs(pa - pb) > max(2, int(runs * SPREAD_SET)):
+            out.append("replayed tickets together: passes %d -> %d of %d" % (pa, pb, runs))
     return out
 
 
@@ -801,7 +882,7 @@ def main(argv=None):
     try:
         if args.cmd == "list":
             for t in load_tasks(args.tasks):
-                print("%-18s %-8s gate %-6s %s" % (t["id"], t["sample"], t["gate"], t["sha"]))
+                print("%-22s %-8s gate %-6s %s" % (t["id"], t.get("ticket") or t.get("sample"), t["gate"], t["sha"]))
             return 0
         return cmd_run(args) if args.cmd == "run" else cmd_compare(args)
     except (EvalError, nousfx_sync.SyncError) as e:
