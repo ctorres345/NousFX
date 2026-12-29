@@ -14,12 +14,15 @@ session_report.py, so the file never sits in a worktree.
 Where each value comes from:
 - merge date, first commit, branch, body: `gh pr view N` (or --pr-json FILE, the same JSON).
 - key: --key, else the branch `<prefix>/<KEY>`. size: --size (the ticket's size label, `size-M` or `M`).
-- rounds and findings fixed: findings.jsonl in the newest `<root>/<project>/reports/<date>-<KEY>/` folder.
+- rounds and findings fixed: findings.jsonl in the newest `<root>/<project>/reports/<date>-<KEY>/` folder. It is
+  per ticket, so every PR of a ticket with several PRs shows the ticket's numbers.
 - tier: the PR body's `Review-Tier: N` line, read as claude/hooks/review-gate.py's body_tiers reads it (first readable line; test_ledger.py checks).
 - Gemini calls, Fable calls, cost, tokens: Claude Code transcripts ($NOUSFX_TRANSCRIPTS or ~/.claude/projects),
   every line whose gitBranch is the PR's branch, and the subagent files of those sessions. Only lines that hold the
   branch are decoded, and only files written since the first commit (or 30 days before the merge when the PR has
-  no commit dates). A reply split over several lines counts once. Cost uses the same list prices as
+  no commit dates), and only lines stamped from a day before the first commit to the merge, so a second PR on the
+  same branch does not count the first one's work. A reply split over several lines counts once, and so does a
+  Gemini call. Cost uses the same list prices as
   scripts/usage-report.py (a copy, since each script ships alone; test_ledger.py checks they match; cache writes
   at 1.25x input): on a subscription plan it is a relative weight, not a bill.
 - The report folder rules (root, project, dated folders, corrections) come from review-loop's session_report.py.
@@ -117,8 +120,10 @@ def first_commit_time(pr):
 
 
 def tier_from_body(body):
-    """The first readable `Review-Tier:` line's tier, as CI reads it; empty when none."""
-    for m in TIER_LINE.finditer(body or ""):
+    """The first readable `Review-Tier:` line's tier, as CI reads it (CI reads the body in text mode, so CRLF
+    counts as a line end); empty when none."""
+    body = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    for m in TIER_LINE.finditer(body):
         v = TIER_VALUE.match(m.group(1))
         if v:
             return v.group(1)
@@ -189,13 +194,25 @@ def read_lines(path, needle=None):
 
 
 class Totals:
-    def __init__(self):
+    def __init__(self, start=None, end=None):
         self.lines = self.usage = self.gemini = self.fable_agents = self.tokens = 0
         self.cost = 0.0
         self.seen = set()
+        self.tools = set()
+        self.start, self.end = start, end
+
+    def in_window(self, d):
+        """False for a line stamped outside [start, end]: an earlier PR on the same branch, or work after the merge.
+        A line with no readable timestamp counts."""
+        t = parse_time(d.get("timestamp"))
+        if not t or t.tzinfo is None:
+            return True
+        return not ((self.start and t < self.start) or (self.end and t > self.end))
 
     def count(self, d):
         """Add one transcript line. True when it is a Fable reply."""
+        if not self.in_window(d):
+            return False
         self.lines += 1
         msg = d.get("message") if isinstance(d.get("message"), dict) else {}
         if d.get("type") != "assistant":
@@ -203,8 +220,10 @@ class Totals:
         content = msg.get("content")
         for b in content if isinstance(content, list) else ():
             if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash":
-                cmd = str((b.get("input") or {}).get("command") or "")
-                if GEMINI_RE.search(cmd) and "--check" not in cmd:
+                cmd = str((b.get("input") or {}).get("command") or "").replace("\\", "/")
+                if GEMINI_RE.search(cmd) and "--check" not in cmd and b.get("id") not in self.tools:
+                    if b.get("id"):
+                        self.tools.add(b.get("id"))
                     self.gemini += 1
         u = msg.get("usage")
         if not isinstance(u, dict):
@@ -222,24 +241,26 @@ class Totals:
         return fam == "fable"
 
 
-def transcript_facts(branch, since):
+def transcript_facts(branch, since, until=None):
     """{gemini_calls, fable_calls, cost_usd, tokens} for the lines on BRANCH; empty values when none are found.
 
     A main session counts line by line (its gitBranch); a subagent file counts whole when its session touched the
-    branch, or line by line otherwise. Files last written before `since`, less a day, are skipped."""
+    branch, or line by line otherwise; either way a line that names another branch is skipped. Files last written
+    before `since`, less a day, are skipped, and so are lines stamped before then or after `until` (the merge)."""
     empty = {"gemini_calls": "", "fable_calls": "", "cost_usd": "", "tokens": ""}
     root = os.path.expanduser(os.environ.get("NOUSFX_TRANSCRIPTS") or "~/.claude/projects")
     if not branch or not os.path.isdir(root):
         warn("no local transcripts (%s): cost and call columns stay empty." % ("no branch" if not branch else root))
         return empty
-    cutoff = since.timestamp() - 86400 if since else 0
+    start = since - datetime.timedelta(days=1) if since else None
+    cutoff = start.timestamp() if start else 0
 
     def recent(paths):
         return [p for p in paths if os.path.getmtime(p) >= cutoff]
     mains = recent(glob.glob(os.path.join(root, "*", "*.jsonl")))
     subs = recent(glob.glob(os.path.join(root, "*", "*", "subagents", "**", "*.jsonl"), recursive=True))
     needle = json.dumps(branch)
-    totals, matched = Totals(), set()
+    totals, matched = Totals(start, until), set()
     for path in mains:
         for d in read_lines(path, needle):
             if d.get("gitBranch") == branch:
@@ -250,7 +271,8 @@ def transcript_facts(branch, since):
         whole = session in matched
         fable = False
         for d in read_lines(path, None if whole else needle):
-            if whole or d.get("gitBranch") == branch:
+            own = d.get("gitBranch")
+            if own == branch or (whole and not own):
                 fable = totals.count(d) or fable
         totals.fable_agents += fable
     if not totals.lines:
@@ -352,7 +374,7 @@ def cmd_add(args):
     row.update(review_facts(project_dir, key))
     try:
         since = first or (merged - datetime.timedelta(days=30) if merged else None)
-        row.update(transcript_facts(branch, since))
+        row.update(transcript_facts(branch, since, merged))
     except (OSError, ValueError, TypeError, AttributeError) as e:
         warn("could not read the transcripts (%s): cost and call columns stay empty." % e)
     path = os.path.join(project_dir, "ledger.csv")

@@ -189,9 +189,9 @@ class Add(Base):
     def test_tier_is_read_like_the_gate_reads_it(self):
         gate = load(os.path.join(ROOT, "claude", "hooks", "review-gate.py"), "review_gate")
         ledger = load(SCRIPT, "ledger")
-        for body in ("Review-Tier: 2 (hooks)", "  review-tier: 3", "x\nReview-Tier: 1 override: computed 2, why\n",
+        for body in ("Review-Tier: 2 (hooks)", "Summary\r\nReview-Tier: 3\r\n", "a\rReview-Tier: 1\r", "  review-tier: 3", "x\nReview-Tier: 1 override: computed 2, why\n",
                      "Review-Tier: 0\nReview-Tier: 3", "no line"):
-            tiers = gate.body_tiers(body)
+            tiers = gate.body_tiers(body.replace("\r\n", "\n").replace("\r", "\n"))
             self.assertEqual(ledger.tier_from_body(body), str(tiers[0][1]) if tiers else "", body)
 
     def test_after_merge_runs_it_and_never_blocks_on_it(self):
@@ -199,6 +199,63 @@ class Add(Base):
             text = f.read()
         self.assertIn("~/.agents/skills/after-merge/scripts/ledger.py add --pr <n>", text)
         self.assertIn("any non-zero exit is a warning: report it and go on", text)
+
+
+class Transcripts(Base):
+    def facts(self, since=None, until=None):
+        mod = load(SCRIPT, "ledger")
+        old = os.environ.get("NOUSFX_TRANSCRIPTS")
+        os.environ["NOUSFX_TRANSCRIPTS"] = self.transcripts
+        try:
+            return mod.transcript_facts(BRANCH, since, until)
+        finally:
+            os.environ.pop("NOUSFX_TRANSCRIPTS") if old is None else os.environ.__setitem__("NOUSFX_TRANSCRIPTS", old)
+
+    def test_a_subagent_on_another_branch_is_not_counted(self):
+        self.write_jsonl(os.path.join(self.transcripts, "p", "s1.jsonl"), [
+            assistant("claude-opus-5-6", {"input_tokens": 1000}, "a1"),
+            assistant("claude-opus-5-6", {"input_tokens": 1000}, "a2", branch="cesar/NFX-360")])
+        self.write_jsonl(os.path.join(self.transcripts, "p", "s1", "subagents", "agent-x.jsonl"), [
+            assistant("claude-fable-5-2", {"input_tokens": 1000000}, "x1", branch="cesar/NFX-360")])
+        facts = self.facts()
+        self.assertEqual((facts["fable_calls"], facts["tokens"]), ("0", "1000"))
+
+    def test_lines_outside_the_pr_window_are_not_counted(self):
+        def at(day, msg_id):
+            d = assistant("claude-opus-5-6", {"input_tokens": 1000}, msg_id)
+            d["timestamp"] = "2026-12-%02dT12:00:00.000Z" % day
+            return d
+        self.write_jsonl(os.path.join(self.transcripts, "p", "s.jsonl"), [at(1, "old"), at(10, "in"), at(20, "after")])
+        start = datetime.datetime(2026, 12, 9, tzinfo=datetime.timezone.utc)
+        end = datetime.datetime(2026, 12, 11, tzinfo=datetime.timezone.utc)
+        os.utime(os.path.join(self.transcripts, "p", "s.jsonl"), (end.timestamp(), end.timestamp()))
+        self.assertEqual(self.facts(start, end)["tokens"], "1000")
+
+    def test_a_gemini_call_seen_twice_counts_once(self):
+        call = dict(bash("python -I -B C:\\Users\\me\\.agents\\skills\\gemini-review\\scripts\\review.py x"), id="tu1")
+        line = assistant("claude-opus-5-6", {"input_tokens": 1}, "g1", tools=[call])
+        self.write_jsonl(os.path.join(self.transcripts, "p", "s.jsonl"), [line])
+        self.write_jsonl(os.path.join(self.transcripts, "p", "s2.jsonl"), [line])
+        self.assertEqual(self.facts()["gemini_calls"], "1")
+
+    def test_a_held_lock_makes_add_wait(self):
+        mod = load(SCRIPT, "ledger")
+        os.makedirs(self.project_dir)
+        path = os.path.join(self.tmp, "pr.json")
+        with open(path, "w") as f:
+            json.dump(pr_json(), f)
+        with mod.Lock(self.ledger):
+            proc = subprocess.Popen([sys.executable, "-B", SCRIPT, "add", "--pr", "401", "--pr-json", path],
+                                    cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+            self.assertIsNone(proc.poll(), "add finished while another run held the lock")
+            self.assertFalse(os.path.exists(self.ledger))
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual([r["pr"] for r in self.rows()], ["401"])
 
 
 class NoTranscript(Base):
