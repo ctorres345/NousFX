@@ -410,14 +410,38 @@ attest: every first-parent commit after C is a two-parent merge
 - The hash is `pr_diff_hash`: git's own `diff-tree` bytes in a pinned format, minus hunk positions and text files' blob ids. I dropped `git patch-id` (design A named it) because review found five ways it skips part of a diff: git config, blank context lines, gitlinks, entries after a binary, and text after a NUL.
 - A skip mark never carries (no review ran), and neither does a mark with open findings or on another branch.
 - A `/via check` pass for the reviewed tree moves with the mark (`carried_from` in `via-check-ok`). A Via skip does not: it was my call for one tree.
-- Only `attest` carries. The PR create hook, the pre-push hook and CI judge the marker as before. CI sees a normal `Review-Gate:` line for the new tree, so I still edit the PR body with the new lines.
-- The carry trusts the local base ref and the `--mark --base` branch. Moving `refs/remotes/origin/<base>` by hand, or naming a branch that is not the PR's real base, lets other code ride along. I treat the first like editing the marker (forging, outside what the gate guards). The second can be a mistake, so `--base` is only for PRs on another base. Leaving it out there is the same mistake: the mark records the default branch, because the review loop never passes `--base`. `--mark` prints the base it recorded, and refuses the PR's own branch. A CI recheck against the PR's real base would close both; it is not built yet.
+- Only `attest` carries. The PR create hook and the pre-push hook judge the marker as before. CI sees a normal `Review-Gate:` line for the new tree plus the `Review-Carried:` line (below), so I still edit the PR body with all the new lines.
+- The carry trusts the local base ref and the `--mark --base` branch. Moving `refs/remotes/origin/<base>` by hand, or naming a branch that is not the PR's real base, lets other code ride along locally. `--base` is only for PRs on another base; leaving it out there is the same mistake (the mark records the default branch, because the review loop never passes `--base`). `--mark` prints the base it recorded, and refuses the PR's own branch. CI rechecks both against the PR's real base (NFX-324, below).
+
+**CI recheck of a carried mark (NFX-324).** A carried mark makes `attest` print one more line:
+
+```
+Review-Gate: <HEAD tree>
+Review-Carried: <HEAD tree> reviewed: <commit C, the commit the review ran on>
+
+CI: verify-carry --tree HEAD^{tree} --base refs/remotes/origin/<the PR's current base>
+    for each Review-Carried line naming HEAD's tree:
+      C in the clone? ── no ──► fail ("needs fetch-depth: 0")
+      walk HEAD's first parents back to C (at most 500):
+        every commit after C has two parents ── no ──► fail
+        each second parent is already on the PR's base ── no ──► fail
+      C not found ──► fail
+    no such line ──► checked as an uncarried PR (as before)
+```
+
+- C is the first reviewed commit, kept over later carries (`reviewed_head` in the marker), so CI checks the whole chain. A mark carried before NFX-324 has no `reviewed_head`: `attest` prints no `Review-Carried:` line and says so on stderr; run the review loop again to get one.
+- The line names HEAD's tree, so a line left in the body from an earlier carry (code pushed and reviewed again since) is ignored instead of failing. A `Review-Carried:` line CI cannot read fails.
+- CI uses the base GitHub reports now, so a PR whose base was changed after `attest` is checked against the new one.
+- CI checks only where the merges came from. The clean-merge, same-diff and check-command rules ran in `attest`, and the trusted check runs on HEAD in CI anyway.
+- The step runs after the attestation and before the PR's code runs. A base gate without `verify-carry` (the PR that adds it) gives a warning and no recheck. The step requires `Carry check passed.` as the gate's last line.
+- Limit: the PR body is written by the author, so deleting the `Review-Carried:` line skips the recheck, just as typing a `Review-Gate:` line skips the review. The recheck catches a wrong `--base` or a stale local ref when `attest`'s output is pasted whole; it does not stop a deliberate edit. CI never passes a carried line it cannot verify. A hand-moved local ref stays like editing the marker locally (forging), but CI now catches what it lets in.
 - Not covered: the stale-workflow trap (PAP-90), where CI runs main's new check command with the PR's old workflow. The PR fails until it is updated, and then this carry covers the update.
 
 Line formats:
 
 - `Review-Gate: <40 or 64 hex chars>`
 - `Review-Gate: <hash> skipped: <reason>` for a recorded skip. The reason is one line.
+- `Review-Carried: <tree> reviewed: <commit>` after a carry-over (NFX-324, see above). A skip never carries, so it never has one.
 
 - `Review-Tier: <0-3> (<reasons>)` on its own line after it, from `--mark --tier N --reasons "..."`. The review loop passes the tier that `tier.py` picked. It tells a reader how deep the review was. `verify-attestation` ignores it; `verify-tier` checks it (see CI tier check).
 - `Review-Tier: <0-3> (<reasons>) override: computed <N>, <reason>` when the tier is below what `tier.py` computes and `--tier-override "<reason>"` was given.

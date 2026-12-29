@@ -206,6 +206,27 @@ jobs:
               skip_label_ok review-skip ;;
           esac
           # end NFX-110
+          # NFX-324 carry recheck: a `Review-Carried: <tree> reviewed: <commit>` line (from `attest` after a carry-over)
+          # passes only when every first-parent commit after the reviewed one is a merge whose second parent is already
+          # on origin/$BASE_REF, the PR's current base. No such line: checked as an uncarried PR. The gate predating
+          # verify-carry (the PR that adds it) gives a warning and no check. Needs the full history (fetch-depth: 0).
+          if grep -q 'sys.argv\[1:2\] == \["verify-carry"\]' "$gate_dir/review-gate.py"; then
+            carry_out=$(python3 -B "$gate_dir/review-gate.py" verify-carry --tree "$tree" --base "refs/remotes/origin/$BASE_REF" \
+                          --text-file "$RUNNER_TEMP/pr-body.txt" --text-file "$RUNNER_TEMP/commit-msg.txt" </dev/null 2>&1) || {
+              printf '%s\n' "$carry_out"
+              echo "::error::The carried review mark does not hold against '$BASE_REF' (message above). Run the review loop on the current code and attest again."
+              exit 1
+            }
+            printf '%s\n' "$carry_out"
+            carry_last=$(printf '%s\n' "$carry_out" | tail -n 1)  # compared exactly, as for the Via outcome
+            if ! [ "$carry_last" = "Carry check passed." ]; then
+              echo "::error::The base gate did not confirm the carry check."
+              exit 1
+            fi
+          else
+            echo "::warning::The gate on '$BASE_REF' has no verify-carry yet, so a carried review mark is not rechecked."
+          fi
+          # end NFX-324
           # The tier check (NFX-70) runs before the slow check command, with the same base copies plus tier.py.
           if ! git show "origin/$BASE_REF:claude/skills/review-loop/scripts/tier.py" > "$gate_dir/tier.py" 2>/dev/null \
              || ! grep -q 'sys.argv\[1:2\] == \["verify-tier"\]' "$gate_dir/review-gate.py"; then
