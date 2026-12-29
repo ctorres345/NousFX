@@ -170,12 +170,24 @@ def family(model):
     return "other"
 
 
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def tokens(u):
+    """The four known usage counts as ints (a null or non-number is 0), or None when none of them is a number:
+    renamed keys must leave the cost empty, not read as 0."""
+    known = [u.get(k) for k in USAGE_KEYS]
+    if not any(isinstance(v, int) and not isinstance(v, bool) for v in known):
+        return None
+    return [v if isinstance(v, int) and not isinstance(v, bool) else 0 for v in known]
+
+
 def cost(fam, u):
     p = PRICES.get(fam)
-    if not p:
+    t = tokens(u)
+    if not p or t is None:
         return 0.0
-    return (u.get("input_tokens", 0) * p[0] + u.get("output_tokens", 0) * p[1]
-            + u.get("cache_read_input_tokens", 0) * p[2] + u.get("cache_creation_input_tokens", 0) * p[0] * 1.25) / 1e6
+    return (t[0] * p[0] + t[1] * p[1] + t[2] * p[2] + t[3] * p[0] * 1.25) / 1e6
 
 
 def read_lines(path, needle=None):
@@ -226,7 +238,8 @@ class Totals:
                         self.tools.add(b.get("id"))
                     self.gemini += 1
         u = msg.get("usage")
-        if not isinstance(u, dict):
+        counts = tokens(u) if isinstance(u, dict) else None
+        if counts is None:
             return False
         key = (msg.get("id"), d.get("requestId"))
         if msg.get("id"):
@@ -236,8 +249,7 @@ class Totals:
         fam = family(msg.get("model"))
         self.usage += 1
         self.cost += cost(fam, u)
-        self.tokens += sum(int(u.get(k, 0) or 0) for k in ("input_tokens", "output_tokens",
-                                                          "cache_read_input_tokens", "cache_creation_input_tokens"))
+        self.tokens += sum(counts)
         return fam == "fable"
 
 
@@ -371,7 +383,11 @@ def cmd_add(args):
         warn("no Review-Tier line in the PR body: the tier stays empty.")
     if not merged:
         warn("no merge time: the date and minutes stay empty.")
-    row.update(review_facts(project_dir, key))
+    try:
+        row.update(review_facts(project_dir, key))
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        warn("could not read the review log (%s): review columns stay empty." % e)
+        row.update(review_rounds="", high_fixed="", med_fixed="")
     try:
         since = first or (merged - datetime.timedelta(days=30) if merged else None)
         row.update(transcript_facts(branch, since, merged))

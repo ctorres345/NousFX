@@ -3,9 +3,11 @@
 
 Run: python3 -B scripts/test_ledger.py [ClassName]
 """
+import contextlib
 import csv
 import datetime
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -277,6 +279,38 @@ class NoTranscript(Base):
         self.assertIn("carry no usage", r.stderr)
         row = self.rows()[0]
         self.assertEqual((row["cost_usd"], row["tokens"]), ("", ""))
+
+    def test_renamed_usage_keys_empty_cost_and_keep_the_row(self):
+        self.write_jsonl(os.path.join(self.transcripts, "p", "s.jsonl"), [
+            assistant("claude-opus-5-6", {"inputTokens": 1000, "outputTokens": 5}, "m1"),
+            assistant("claude-opus-5-6", {"input_tokens": None}, "m2")])
+        r = self.add()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("carry no usage", r.stderr)
+        row = self.rows()[0]
+        self.assertEqual((row["cost_usd"], row["tokens"], row["gemini_calls"]), ("", "", "0"))
+
+    def test_an_unreadable_review_log_keeps_the_row(self):
+        mod = load(SCRIPT, "ledger")
+
+        def broken(*_args):
+            raise PermissionError("denied")
+        mod.review_facts = broken
+        path = os.path.join(self.tmp, "pr.json")
+        with open(path, "w") as f:
+            json.dump(pr_json(), f)
+        args = mod.argparse.Namespace(pr=401, key=None, size=None, pr_json=path)
+        old = dict(os.environ)
+        os.environ.update(NOUSFX_REPORT_ROOT=self.root, NOUSFX_TRANSCRIPTS=self.transcripts)
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(mod.cmd_add(args), 0)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertIn("could not read the review log", err.getvalue())
+        self.assertEqual(self.rows()[0]["review_rounds"], "")
 
     def test_missing_review_facts_stay_empty(self):
         r = self.add(pr_json(body="no tier here"))
