@@ -146,7 +146,28 @@ What it does not stop (the Bash gap):
 | a script: `python x.py`, `node x.js` that opens `.env` | no |
 | `npm install`, `flutter pub get`, `pod install` rewriting a lockfile | no, and that is wanted |
 
-For a hard stop on everything, Claude Code's sandbox is the tool, not these rules. agy has no matching setting yet (its gate guards only its own files); that is a follow-up ticket.
+For a hard stop on everything, Claude Code's sandbox is the tool, not these rules.
+
+### agy gets the same list (NFX-318)
+
+agy has no deny setting, so its hook does the job. With `--tools agy`, sync writes `deny-list.json` next to `agy_gate.py` in the plugin folder, made from the same rules as above (minus `deny.toml` exclusions). Its sha256 is the fourth `--expect` hash in `hooks.json`, so an edited list denies every call. A second `PreToolUse` group runs the adapter on agy's file tools.
+
+| | Claude Code | agy |
+|---|---|---|
+| Where the rules live | `permissions.deny` in `~/.claude/settings.json` | `deny-list.json`, checked by `agy_gate.py` |
+| Tools covered | Read (also Grep, Glob), Edit (also Write, MultiEdit, NotebookEdit) | `read_file`, `view_file` (read list); `write_file`, `edit_file` (edit list). agy has no multi-edit tool (NFX-313 item 2) |
+| Secrets, gate files | read and edit denied | read and edit denied |
+| Lockfiles | edit denied | edit denied |
+| Plugin folder (`~/.gemini/config/plugins/nousfx`) | not applicable | write and edit denied; reading is fine (rules, skills) |
+| State home (`~/.config/nousfx`) | not covered | every file tool denied |
+| `deny.toml` exclusions | honoured | honoured (same input) |
+| A link named like a normal file that points at `.env` | Claude resolves it | denied: the adapter checks the path and its real path |
+| `cat .env` in the shell | denied (Claude checks the files these commands name) | **passes**: only the file tools are checked |
+| `grep -r`, a script, `npm install` | passes | passes |
+| A search or list tool that reads file contents | Grep and Glob follow the Read rules | not checked: NFX-313 recorded only `read_file`, `write_file` and `edit_file`; a tool found later needs adding to the matcher |
+| Gate waivers (`--skip`, `--tier-override`, `--allow-branch`, `--via-skip`) | `ask` rules | `force_ask`: agy asks even after "always allow"; `agy -p` denies it by itself. A deny instead when a parent process up to the agy CLI carries `--dangerously-skip-permissions` (it skips force_ask), or when the hook cannot find a process named `agy` among its parents (Windows, an agy started as `node cli.js`) |
+
+Names match case-insensitively, and each `*` stays inside one folder name; a Windows stream suffix (`x.pem::$DATA`) and a `\\?\` prefix do not hide a file. A relative path is checked against agy's `cwd` and every workspace folder. A file call with no readable path, or a relative path with nothing to resolve it from, is a deny. The check starts no subprocess; NFX-313 measured about 40 ms per hooked call inside agy.
 
 ### Keeping my own rules
 
@@ -320,8 +341,8 @@ harness/AGENTS.md + agy.overlay.md + local.md + local.agy.md
 ~/.gemini/config/plugins/nousfx/rules/AGENTS.md     generated, same header style as CLAUDE.md
 ~/.gemini/config/plugins/nousfx/skills/<name>       link to ~/.agents/skills/<name>
 ~/.gemini/config/plugins/nousfx/mcp_config.json     from the MCP list (below)
-~/.gemini/config/plugins/nousfx/hooks.json          the review gate and the device guard on run_command
-~/.gemini/config/plugins/nousfx/hooks/              agy_gate.py, review-gate.py, pr_create_parser.py, device_guard.py (copies), git_refs.py (copy, not in the hashes: only `--mark` loads it)
+~/.gemini/config/plugins/nousfx/hooks.json          the review gate and the device guard on run_command, the deny list on the file tools
+~/.gemini/config/plugins/nousfx/hooks/              agy_gate.py, review-gate.py, pr_create_parser.py, device_guard.py (copies), git_refs.py (copy, not in the hashes: only `--mark` loads it), deny-list.json (generated)
 ```
 
 - My own `~/.gemini/config/rules/AGENTS.md` and the global `mcp_config.json` are never read or written. To turn the plugin off I run `agy plugin disable nousfx`.
@@ -329,7 +350,7 @@ harness/AGENTS.md + agy.overlay.md + local.md + local.agy.md
 - The agy rules have no Claude-only terms. A test checks the generated file, and sync warns when my `local.md` holds one.
 - The rules file must stay under agy's 24,000 byte cap, or the run fails before writing.
 - The skill links use the same manifest, collision rule and `--restore` journal as the other skill links.
-- The review gate is wired too (`docs/review-gate.md`, "agy adapter"), with the hashes of its three files in `hooks.json`. After writing, sync runs the adapter once: a PR create in a throwaway repo must be denied and a harmless command must get no answer. If not, the run fails and `--restore` undoes it.
+- The review gate is wired too (`docs/review-gate.md`, "agy adapter"), with the hashes of its four files (adapter, gate, parser, `deny-list.json`) in `hooks.json`. The same adapter keeps agy's file tools off secret files ("Deny list", above). After writing, sync runs the adapter: a PR create in a throwaway repo must be denied, a harmless command must get no answer, `read_file` of the review marker must be denied (not a `.env`: `deny.toml` may drop those rules) and of a normal file must get no answer. If not, the run fails and `--restore` undoes it.
 
 ## Project mode
 

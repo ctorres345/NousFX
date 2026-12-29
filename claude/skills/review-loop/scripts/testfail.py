@@ -204,7 +204,7 @@ def find_gate(cwd):
 
 def verify_agy_gate(path):
     """Refuse the agy plugin gate unless hooks.json names its sha256 (and pr_create_parser.py's) in --expect
-    (NFX-316). agy file tools are not hooked yet, so a model could edit the plugin gate; hooks.json is guarded."""
+    (NFX-316). agy write and edit file tools are denied in the plugin folder since NFX-318, but a shell or script still could; hooks.json is guarded."""
     hooks_dir = os.path.dirname(path)
     hooks_json = os.path.join(os.path.dirname(hooks_dir), "hooks.json")
     sync_hint = "Run `python3 -B scripts/nousfx_sync.py --tools agy` to refresh it."
