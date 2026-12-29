@@ -49,7 +49,7 @@ class Rules(Base):
         self.assertEqual(sorted(out), sorted(os.path.join(base, *rel) for rel in (
             ("plugin.json",), ("rules", "AGENTS.md"), ("hooks.json",), ("hooks", "agy_gate.py"),
             ("hooks", "review-gate.py"), ("hooks", "pr_create_parser.py"), ("hooks", "git_refs.py"),
-            ("hooks", "nousfx-drift.py"), ("hooks", "device_guard.py"))))
+            ("hooks", "nousfx-drift.py"), ("hooks", "device_guard.py"), ("hooks", "deny-list.json"))))
         self.assertIn('"name": "nousfx"', out[os.path.join(base, "plugin.json")])
         self.assertTrue(out[os.path.join(base, "plugin.json")].endswith("\n"))
 
@@ -116,7 +116,7 @@ class Hooks(Base):
     def test_hooks_json_runs_the_adapter_from_the_plugin_folder(self):
         base = agy.plugin_dir(self.home)
         cfg = json.loads(self.plan()[os.path.join(base, "hooks.json")])
-        (entry,) = cfg["nousfx-review-gate"]["PreToolUse"]
+        entry = cfg["nousfx-review-gate"]["PreToolUse"][0]  # first: other scripts read the hashes from here
         self.assertEqual(entry["matcher"], "run_command|.*create_pull_request")
         (hook,) = entry["hooks"]
         self.assertEqual(hook["type"], "command")
@@ -125,8 +125,39 @@ class Hooks(Base):
         hashes = hook["command"].rsplit(" ", 1)[1].split(",")
         plan = self.plan()
         self.assertEqual(hashes, [agy.sha256(plan[os.path.join(base, "hooks", n)])
-                                  for n in ("agy_gate.py", "review-gate.py", "pr_create_parser.py")])
+                                  for n in ("agy_gate.py", "review-gate.py", "pr_create_parser.py", "deny-list.json")])
         self.assertEqual(hook["timeout"], 60)
+
+    def test_file_tool_matcher_runs_the_same_pinned_adapter(self):
+        """NFX-318: a second group on the file tools NFX-313 recorded, with the same four-hash command."""
+        base = agy.plugin_dir(self.home)
+        cfg = json.loads(self.plan()[os.path.join(base, "hooks.json")])
+        shell, files = cfg["nousfx-review-gate"]["PreToolUse"]
+        self.assertEqual(files["matcher"], "read_file|view_file|write_file|edit_file")
+        for name in ("read_file", "write_file", "edit_file"):  # every name NFX-313 item 2 recorded
+            self.assertIn(name, files["matcher"].split("|"))
+        self.assertEqual(files["hooks"], shell["hooks"])
+        self.assertEqual(len(files["hooks"][0]["command"].rsplit(" ", 1)[1].split(",")), 4)
+
+    def test_file_tool_matcher_deny_list_follows_the_claude_rules_and_deny_toml(self):
+        base = agy.plugin_dir(self.home)
+        path = os.path.join(base, "hooks", "deny-list.json")
+        data = json.loads(self.plan()[path])
+        self.assertIn(".env*", data["read"])
+        self.assertIn(".env*", data["edit"])
+        self.assertIn("claude-review-ok", data["read"])
+        self.assertIn("package-lock.json", data["edit"])
+        self.assertNotIn("package-lock.json", data["read"])  # lockfiles: edit only, as in Claude
+        self.assertEqual(data["no_access_dirs"], [self.state])
+        write(os.path.join(self.state, "deny.toml"), 'exclude = ["//**/*.key", "Edit(//**/pubspec.lock)"]\n')
+        data = json.loads(self.plan()[path])
+        self.assertNotIn("*.key", data["read"] + data["edit"])
+        self.assertNotIn("pubspec.lock", data["edit"])
+        self.assertIn("yarn.lock", data["edit"])
+        write(os.path.join(self.state, "deny.toml"), 'exclude = ["nope"]\n')
+        with self.assertRaises(SyncError) as cm:
+            self.plan()
+        self.assertEqual(cm.exception.code, 2)
 
     def test_hooks_json_registers_the_device_guard(self):
         base = agy.plugin_dir(self.home)
@@ -218,6 +249,39 @@ class Hooks(Base):
         with self.assertRaises(SyncError) as cm:
             agy.self_test(agy.plugin_dir(self.home), SyncError)
         self.assertIn("self-test failed", str(cm.exception))
+
+    def test_self_test_fails_when_the_file_tools_are_not_guarded(self):
+        """An adapter that still gates PR creates but lets file tools through fails the self-test (NFX-318)."""
+        out = self.plan()
+        for path, text in out.items():
+            write(path, text)
+        adapter = os.path.join(agy.plugin_dir(self.home), "hooks", "agy_gate.py")
+        text = read(adapter).replace('        if kind:\n', '        if False:\n')
+        self.assertNotEqual(text, read(adapter))
+        write(adapter, text)
+        hooks_json = os.path.join(agy.plugin_dir(self.home), "hooks.json")  # re-pin, as a matching sync would
+        write(hooks_json, read(hooks_json).replace(agy.sha256(out[adapter]), agy.sha256(text)))
+        with self.assertRaises(SyncError) as cm:
+            agy.self_test(agy.plugin_dir(self.home), SyncError)
+        self.assertIn("read_file of the review marker", str(cm.exception))
+
+    def test_self_test_passes_when_deny_toml_drops_the_env_rules(self):
+        write(os.path.join(self.state, "deny.toml"), 'exclude = ["//**/.env*", "//**/*.env"]\n')
+        for path, text in self.plan().items():
+            write(path, text)
+        agy.self_test(agy.plugin_dir(self.home), SyncError)
+
+    def test_self_test_fails_without_the_file_tool_group(self):
+        out = self.plan()
+        for path, text in out.items():
+            write(path, text)
+        hooks_json = os.path.join(agy.plugin_dir(self.home), "hooks.json")
+        cfg = json.loads(read(hooks_json))
+        cfg["nousfx-review-gate"]["PreToolUse"] = cfg["nousfx-review-gate"]["PreToolUse"][:1]
+        write(hooks_json, json.dumps(cfg))
+        with self.assertRaises(SyncError) as cm:
+            agy.self_test(agy.plugin_dir(self.home), SyncError)
+        self.assertIn("read_file|view_file|write_file|edit_file", str(cm.exception))
 
 
 class SelfTestEnvironment(Base):

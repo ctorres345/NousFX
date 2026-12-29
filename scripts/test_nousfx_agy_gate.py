@@ -23,10 +23,24 @@ ADAPTER = os.path.join(REPO, "harness", "agy", "agy_gate.py")
 GATE_DIR = os.path.join(REPO, "claude", "hooks")
 GATE_FILES = ("review-gate.py", "pr_create_parser.py")
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # tests must not touch another repo
+HASHED = ("agy_gate.py", "review-gate.py", "pr_create_parser.py", "deny-list.json")
+sys.path.insert(0, HERE)
+import nousfx_agy  # noqa: E402
+from nousfx_sync import SyncError  # noqa: E402
 
 
 def payload(command, workspaces, name="run_command", **args):
     return {"toolCall": {"name": name, "args": {"CommandLine": command, **args}}, "workspacePaths": workspaces}
+
+
+def file_call(name, path, workspaces=None, cwd=None, key="Path"):
+    """A file tool call as agy 1.5.18 sends it (NFX-313 item 2: read_file/write_file/edit_file with Path)."""
+    out = {"toolCall": {"name": name, "args": {key: path}}}
+    if workspaces is not None:
+        out["workspacePaths"] = workspaces
+    if cwd is not None:
+        out["cwd"] = cwd
+    return out
 
 
 def body_line(repo):
@@ -58,6 +72,10 @@ class Base(unittest.TestCase):
         tier_dir = os.path.join(self.tmp, "plugins", "nousfx", "skills", "review-loop", "scripts")
         os.makedirs(tier_dir)
         shutil.copy(os.path.join(REPO, "claude", "skills", "review-loop", "scripts", "tier.py"), tier_dir)
+        self.state = os.path.join(self.tmp, "state")
+        os.makedirs(self.state)
+        with open(os.path.join(self.hooks, "deny-list.json"), "w", encoding="utf-8") as f:
+            f.write(nousfx_agy.deny_list_text(self.state, self.tmp, SyncError))
         self.repo = os.path.join(self.tmp, "repo")
         os.makedirs(self.repo)
         self.init_repo(self.repo, "cesar/DEM-1")
@@ -82,11 +100,10 @@ class Base(unittest.TestCase):
                        cwd=self.repo, check=True, capture_output=True, env=CLEAN_ENV)
 
     def expect(self, hooks=None):
-        """The --expect value sync writes into hooks.json: hashes of the three files as they are now."""
+        """The --expect value sync writes into hooks.json: hashes of the four files as they are now."""
         hooks_dir = hooks or self.hooks
-        names = ("agy_gate.py", "review-gate.py", "pr_create_parser.py")
         out = []
-        for n in names:
+        for n in HASHED:
             with open(os.path.join(hooks_dir, n), "rb") as f:
                 out.append(hashlib.sha256(f.read()).hexdigest())
         return ",".join(out)
@@ -135,7 +152,7 @@ class Gate(Base):
         self.assertSilent(payload("git status", [self.repo]))
 
     def test_other_tools_are_left_to_agy(self):
-        self.assertSilent(payload("gh pr create", [self.repo], name="view_file"))
+        self.assertSilent(payload("gh pr create", [self.repo], name="list_dir"))
 
     def test_workspace_that_is_not_a_repo_judges_the_command(self):
         plain = os.path.join(self.tmp, "plain")
@@ -196,7 +213,7 @@ class Gate(Base):
             self.assertDeny(payload("gh pr create", [self.repo], **{key: unreviewed}))
 
     def test_unrelated_tools_are_left_to_agy_even_without_workspaces(self):
-        self.assertSilent({"toolCall": {"name": "read_file", "args": {}}})
+        self.assertSilent({"toolCall": {"name": "list_dir", "args": {}}})  # file tools are checked: FileDeny
 
     def test_mcp_create_tool_is_gated(self):
         call = {"toolCall": {"name": "mcp_github_create_pull_request", "args": {}}, "workspacePaths": [self.repo]}
@@ -235,13 +252,27 @@ class Integrity(Base):
         r = self.run_adapter(call, expect="")  # hooks.json without --expect
         self.assertIn("no file hashes", json.loads(r.stdout)["reason"])
         good = self.expect().split(",")
-        for i, name in enumerate(("agy_gate.py", "review-gate.py", "pr_create_parser.py")):
+        for i, name in enumerate(HASHED):
             bad = good[:]
             bad[i] = "0" * 64
             r = self.run_adapter(call, expect=",".join(bad))
             self.assertIn(name, json.loads(r.stdout)["reason"])
         r = self.run_adapter(call, expect="abc")
         self.assertIn("malformed", json.loads(r.stdout)["reason"])
+        r = self.run_adapter(call, expect=",".join(good[:3]))  # an old three-hash hooks.json
+        self.assertIn("restart agy", json.loads(r.stdout)["reason"])
+
+    def test_an_edited_deny_list_denies_every_call(self):
+        expect = self.expect()
+        path = os.path.join(self.hooks, "deny-list.json")
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        data["read"] = []
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        for call in (payload("ls", [self.repo]), file_call("read_file", os.path.join(self.repo, "f.txt"), [self.repo])):
+            r = self.run_adapter(call, expect=expect)
+            self.assertIn("deny-list.json does not match", json.loads(r.stdout)["reason"])
 
     def test_an_edited_gate_copy_is_caught(self):
         expect = self.expect()
@@ -323,11 +354,7 @@ class Integrity(Base):
             f"python3 -I -B {gate} marker",
             f"python3 -I -B {gate} attest --extra",
             f"python3 -I -B {gate} run-check --ref HEAD",
-            # waiver flags & flag-smuggling
-            f'python3 -I -B {gate} --mark --skip "waived"',
-            f"python3 -I -B {gate} --mark --tier-override 1",
-            f'python3 -I -B {gate} --mark --allow-branch "x"',
-            f'python3 -I -B {gate} --mark --via-skip "x"',
+            # flag-smuggling (plain waiver flags get force_ask: Waiver below)
             f"python3 -I -B {gate} --mark $'\\x2d\\x2dallow-branch' x",
             f"python3 -I -B {gate} --mark --{{allow-branch,x}} x",
             # symlinks, copies elsewhere, relative paths
@@ -351,6 +378,208 @@ class Integrity(Base):
         ):
             r = self.run_adapter(payload(cmd, [self.repo]), env=env, hooks=home_hooks)
             self.assertEqual((r.returncode, json.loads(r.stdout).get("decision")), (0, "deny"), cmd)
+
+
+class FileDeny(Base):
+    """NFX-318: agy's file tools get the same secret, lockfile and gate-file rules as Claude's Read and Edit."""
+    TOOLS = ("read_file", "view_file", "write_file", "edit_file")
+
+    def reason(self, call):
+        r = self.run_adapter(call)
+        out = r.stdout.strip()
+        return r.returncode, (json.loads(out) if out else None)
+
+    def test_file_deny_secret_paths_for_every_recorded_tool(self):
+        for name in self.TOOLS:
+            for rel in (".env", ".env.local", "sub/.env", "app/google-services.json", "id_ed25519", "certs/x.PEM",
+                        ".git/claude-review-ok", ".git/worktrees/w/claude-review-stamp-key"):
+                code, out = self.reason(file_call(name, os.path.join(self.repo, rel), [self.repo]))
+                self.assertEqual((code, out and out["decision"]), (0, "deny"), (name, rel))
+                self.assertIn("NousFX deny list", out["reason"])
+
+    def test_file_deny_allows_normal_files(self):
+        for name in self.TOOLS:
+            for rel in ("f.txt", "src/SecretsRepository.kt", "env.md", "notes/environment.md"):
+                self.assertSilent(file_call(name, os.path.join(self.repo, rel), [self.repo]))
+
+    def test_file_deny_lockfiles_edit_only(self):
+        lock = os.path.join(self.repo, "package-lock.json")
+        for name in ("read_file", "view_file"):
+            self.assertSilent(file_call(name, lock, [self.repo]))
+        for name in ("write_file", "edit_file"):
+            self.assertDeny(file_call(name, lock, [self.repo]))
+        self.assertDeny(file_call("edit_file", os.path.join(self.repo, "gradle", "dependency-locks", "a.lockfile")))
+
+    def test_file_deny_plugin_folder_and_state_home(self):
+        plugin = os.path.dirname(self.hooks)
+        for name in ("write_file", "edit_file"):
+            for path in (os.path.join(self.hooks, "agy_gate.py"), os.path.join(plugin, "hooks.json"),
+                         os.path.join(plugin, "rules", "AGENTS.md")):
+                code, out = self.reason(file_call(name, path, [self.repo]))
+                self.assertIn("NousFX agy plugin", out["reason"], (name, path))
+        self.assertSilent(file_call("read_file", os.path.join(plugin, "rules", "AGENTS.md"), [self.repo]))
+        for name in self.TOOLS:
+            code, out = self.reason(file_call(name, os.path.join(self.state, "local.md"), [self.repo]))
+            self.assertIn("NousFX state folder", out["reason"], name)
+
+    def test_file_deny_symlinked_state_home_and_plugin_folder(self):
+        real_state = os.path.join(self.tmp, "dotfiles", "nousfx")
+        os.makedirs(os.path.dirname(real_state))
+        os.rmdir(self.state)
+        os.makedirs(real_state)
+        os.symlink(real_state, self.state)
+        self.assertDeny(file_call("read_file", os.path.join(real_state, "local.md"), [self.repo]))
+        real_plugins = os.path.join(self.tmp, "dotfiles", "plugins")
+        shutil.move(os.path.join(self.tmp, "plugins"), real_plugins)
+        os.symlink(real_plugins, os.path.join(self.tmp, "plugins"))
+        self.assertDeny(file_call("write_file", os.path.join(real_plugins, "nousfx", "hooks", "x.py"), [self.repo]))
+
+    def test_file_deny_relative_paths_links_and_home(self):
+        self.assertDeny(file_call("read_file", ".env", [self.repo]))
+        self.assertDeny(file_call("read_file", "sub/../.env", cwd=self.repo))
+        self.assertSilent(file_call("read_file", "f.txt", cwd=self.repo))
+        link = os.path.join(self.repo, "innocent.txt")  # a link named like a normal file, pointing at a secret
+        with open(os.path.join(self.repo, ".env"), "w", encoding="utf-8") as f:
+            f.write("KEY=1\n")
+        os.symlink(os.path.join(self.repo, ".env"), link)
+        self.assertDeny(file_call("read_file", link, [self.repo]))
+        env = {**CLEAN_ENV, "HOME": self.tmp}
+        r = self.run_adapter(file_call("read_file", "~/.ssh/id_rsa"), env=env)
+        self.assertEqual(json.loads(r.stdout)["decision"], "deny")
+
+    def test_file_deny_windows_path_forms(self):
+        sys.path.insert(0, self.hooks)
+        try:
+            gate = load_adapter(os.path.join(self.hooks, "agy_gate.py"))
+        finally:
+            sys.path.remove(self.hooks)
+        self.assertEqual(gate.name_hit("C:\\repo\\x.pem::$DATA", ["*.pem"]), "*.pem")
+        self.assertEqual(gate.name_hit("c:/repo/.npmrc", [".npmrc"]), ".npmrc")
+        self.assertTrue(gate.under("\\\\?\\C:\\Users\\x\\.config\\nousfx\\deny.toml", ["C:/Users/x/.config/nousfx"]))
+        self.assertFalse(gate.under("C:/Users/x/.config/nousfx2/a", ["C:/Users/x/.config/nousfx"]))
+
+    def test_file_deny_relative_path_checked_against_every_base(self):
+        sub = os.path.join(self.repo, "sub")
+        os.makedirs(sub)
+        rel = os.path.relpath(os.path.join(self.state, "local.md"), self.repo)
+        self.assertDeny(file_call("write_file", rel, [self.repo], cwd=sub))  # resolves into the state home from the root
+
+    def test_file_deny_file_uri(self):
+        self.assertDeny(file_call("write_file", "file://" + os.path.join(self.state, "deny.toml"), [self.repo]))
+        self.assertDeny(file_call("read_file", "file://" + os.path.join(self.repo, "%2Eenv"), [self.repo]))
+        self.assertDeny(file_call("read_file", os.path.join(self.repo, "x.pem") + " ", [self.repo]))
+
+    def test_file_deny_fails_closed(self):
+        for bad in (file_call("read_file", ""), file_call("read_file", "x", key="Content"),
+                    file_call("read_file", "relative.txt"),  # nothing to resolve it from
+                    {"toolCall": {"name": "read_file", "args": {"Path": 3}}, "workspacePaths": [self.repo]},
+                    {"toolCall": {"name": "read_file", "args": "x"}, "workspacePaths": [self.repo]},
+                    file_call("read_file", "f.txt", cwd=7)):
+            self.assertDeny(bad)
+        path = os.path.join(self.hooks, "deny-list.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"read": "oops"}')
+        r = self.run_adapter(file_call("read_file", os.path.join(self.repo, "f.txt"), [self.repo]))
+        self.assertEqual(json.loads(r.stdout)["decision"], "deny")
+
+    def test_file_deny_longer_tool_names_with_a_path(self):
+        """The matcher regex is unanchored: a longer name holding a file tool name is checked when it names a path,
+        and left to agy when it does not."""
+        self.assertDeny(file_call("mcp_fs_write_file", os.path.join(self.repo, ".env"), [self.repo]))
+        self.assertDeny(file_call("multi_edit_file", os.path.join(self.repo, "package-lock.json"), [self.repo]))
+        self.assertSilent(file_call("mcp_fs_read_file", os.path.join(self.repo, "package-lock.json"), [self.repo]))
+        self.assertSilent({"toolCall": {"name": "drive_read_file_content", "args": {"fileId": "x"}}})
+
+    def test_file_deny_is_fast(self):
+        """No subprocess on a file call: well under NFX-313's ~40 ms per call inside agy (budget, not proof)."""
+        call = json.dumps(file_call("read_file", os.path.join(self.repo, "f.txt"), [self.repo]))
+        start = time.monotonic()
+        for _ in range(5):
+            self.run_adapter(call)
+        self.assertLess((time.monotonic() - start) / 5, 1.0)
+
+
+class Waiver(Base):
+    """NFX-318: a review-gate waiver asks the user (force_ask); agy -p denies a force_ask by itself (NFX-313
+    item 5), and --dangerously-skip-permissions, which skips it, turns it into a deny."""
+
+    def answer(self, command, wrapper_args=(), under_agy=True):
+        """The adapter's answer, run from a parent process named agy (a shell script running python) whose command line
+        carries wrapper_args, as agy starts its hooks; under_agy=False runs it with no agy ancestor."""
+        call = json.dumps(payload(command, [self.repo]))
+        adapter = [sys.executable, "-I", "-B", os.path.join(self.hooks, "agy_gate.py"), "--expect", self.expect()]
+        if under_agy:
+            # a shell script, not a link to python: macOS framework pythons re-exec under their own name, so ps
+            # would never show `agy`; the shell stays a parent and ps shows `/bin/sh .../agy ...`
+            agy = os.path.join(self.tmp, "bin", "agy")
+            if not os.path.exists(agy):
+                os.makedirs(os.path.dirname(agy))
+                with open(agy, "w", encoding="utf-8") as f:
+                    f.write(f'#!/bin/sh\n"{sys.executable}" "$@"\n')
+                os.chmod(agy, 0o755)
+            code = ("import subprocess, sys; r = subprocess.run(sys.argv[%d:], input=sys.stdin.read(), text=True, "
+                    "capture_output=True); sys.stdout.write(r.stdout)") % (1 + len(wrapper_args))
+            argv = ["/bin/sh", agy, "-c", code, *wrapper_args, *adapter]
+        else:
+            argv = adapter
+        r = subprocess.run(argv, input=call, cwd=self.tmp, capture_output=True, text=True, timeout=60, env=CLEAN_ENV)
+        return json.loads(r.stdout) if r.stdout.strip() else None
+
+    def test_waiver_gives_force_ask(self):
+        gate = os.path.join(self.hooks, "review-gate.py")
+        for command in (f'python3 -I -B {gate} --mark --skip "waived"', f"python3 -I -B {gate} --mark --tier-override 1",
+                        f'python3 -I -B {gate} --mark --allow-branch "x"', f'python3 -I -B {gate} --mark --via-skip x',
+                        f"python3 -I -B {gate} --mark --sk'ip' x", f"python3 -I -B {gate} --mark \\-\\-tier-override 1",
+                        f'python3 -I -B {gate} --allow-branch "reason"', f'python3 -I -B {gate} --via-skip "reason"',
+                        "python3 ~/.claude/hooks/review-gate.py --mark --sk'ip' x",
+                        "python3 ~/.claude/hooks/Review-Gate.py --mark --skip x",  # a disk that ignores case
+                        "python3 ~/.claude/hooks/review-gat?.py --tier-override 1", "python3 /tmp/copy.py --allow-branch x",
+                        'python3 ~/.claude/hooks/review-gate.py --mark --skip "x"'):  # Claude's copy too
+            out = self.answer(command)
+            self.assertEqual(out and out["decision"], "force_ask" if os.name != "nt" else "deny", command)
+        self.assertIsNone(self.answer(f"python3 -I -B {gate} --mark --findings 0"))
+
+    def test_waiver_denied_under_skip_permissions(self):
+        if os.name == "nt":
+            self.skipTest("POSIX ps walk")
+        gate = os.path.join(self.hooks, "review-gate.py")
+        out = self.answer(f'python3 -I -B {gate} --mark --skip "waived"', ("--dangerously-skip-permissions",))
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("--dangerously-skip-permissions", out["reason"])
+
+    def test_waiver_denied_when_no_agy_ancestor_is_found(self):
+        """Fail closed: a hook whose parents never reach the agy CLI (a container where agy is pid 1 and
+        re-parented, a daemon) cannot tell whether the prompt would be skipped."""
+        gate = os.path.join(self.hooks, "review-gate.py")
+        out = self.answer(f'python3 -I -B {gate} --mark --skip "waived"', under_agy=False)
+        self.assertEqual(out["decision"], "deny")  # the reason depends on what runs the tests further up
+        self.assertIn("run the waiver in their own terminal", out["reason"])
+
+    def test_waiver_never_softens_a_deny(self):
+        gate = os.path.join(self.hooks, "review-gate.py")
+        for command in (f'python3 -I -B {gate} --mark --skip "x" && rm -rf {self.hooks}',
+                        'python3 ~/.claude/hooks/review-gate.py --mark --skip x && gh pr create --fill'):
+            self.assertEqual(self.answer(command)["decision"], "deny", command)
+
+
+class TopLevelCwd(Base):
+    def test_top_level_cwd_is_checked(self):
+        """NFX-313 item 7: agy sends the launch folder as cwd; a PR create there is judged in that repo."""
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        self.init_repo(other, "wrong-branch")
+        self.mark()  # self.repo is reviewed; the cwd repo is not
+        call = payload("gh pr create --fill", [self.repo])
+        self.assertSilent({**call, "toolCall": {"name": "run_command",
+                                                "args": {"CommandLine": f"gh pr create --fill --body '{body_line(self.repo)}'"}}})
+        call = payload(f"gh pr create --fill --body '{body_line(self.repo)}'", [self.repo])
+        self.assertDeny({**call, "cwd": other})
+
+    def test_bad_cwd_fails_closed_for_a_create(self):
+        call = payload("gh pr create --fill", [self.repo])
+        self.assertDeny({**call, "cwd": 7})
+        self.assertDeny({**call, "cwd": os.path.join(self.tmp, "missing")})
+        self.assertSilent({**payload("ls", [self.repo]), "cwd": os.path.join(self.tmp, "missing")})
 
 
 class FailClosed(Base):
