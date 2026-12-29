@@ -504,18 +504,22 @@ class Waiver(Base):
     item 5), and --dangerously-skip-permissions, which skips it, turns it into a deny."""
 
     def answer(self, command, wrapper_args=(), under_agy=True):
-        """The adapter's answer, run from a parent process named agy (a link to python) whose command line
+        """The adapter's answer, run from a parent process named agy (a shell script running python) whose command line
         carries wrapper_args, as agy starts its hooks; under_agy=False runs it with no agy ancestor."""
         call = json.dumps(payload(command, [self.repo]))
         adapter = [sys.executable, "-I", "-B", os.path.join(self.hooks, "agy_gate.py"), "--expect", self.expect()]
         if under_agy:
+            # a shell script, not a link to python: macOS framework pythons re-exec under their own name, so ps
+            # would never show `agy`; the shell stays a parent and ps shows `/bin/sh .../agy ...`
             agy = os.path.join(self.tmp, "bin", "agy")
             if not os.path.exists(agy):
                 os.makedirs(os.path.dirname(agy))
-                os.symlink(sys.executable, agy)
+                with open(agy, "w", encoding="utf-8") as f:
+                    f.write(f'#!/bin/sh\n"{sys.executable}" "$@"\n')
+                os.chmod(agy, 0o755)
             code = ("import subprocess, sys; r = subprocess.run(sys.argv[%d:], input=sys.stdin.read(), text=True, "
                     "capture_output=True); sys.stdout.write(r.stdout)") % (1 + len(wrapper_args))
-            argv = [agy, "-c", code, *wrapper_args, *adapter]
+            argv = ["/bin/sh", agy, "-c", code, *wrapper_args, *adapter]
         else:
             argv = adapter
         r = subprocess.run(argv, input=call, cwd=self.tmp, capture_output=True, text=True, timeout=60, env=CLEAN_ENV)
