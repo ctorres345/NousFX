@@ -3,8 +3,9 @@
 Sync owns one folder, <home>/.gemini/config/plugins/nousfx/:
   plugin.json       the plugin manifest
   rules/AGENTS.md   generated header + neutral rules + agy overlay + local.md + local.agy.md
-  hooks.json        the review gate and the device guard (PreToolUse) and the SessionStart drift hook (nousfx-drift.py)
-  hooks/            agy_gate.py (harness/agy), the gate/parser/drift copies (claude/hooks)
+  hooks.json        the review gate, the file-tool deny list and the device guard (PreToolUse) and the SessionStart
+                    drift hook (nousfx-drift.py)
+  hooks/            agy_gate.py (harness/agy), the gate/parser/drift copies (claude/hooks), deny-list.json (generated)
 (skills/<name> links come from nousfx_skills.plan). Nothing else under .gemini is touched.
 """
 import hashlib
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 
+import nousfx_deny
 import nousfx_prefix
 
 PLUGIN_REL = os.path.join(".gemini", "config", "plugins", "nousfx")
@@ -33,6 +35,10 @@ ADAPTER = "agy_gate.py"  # copied from harness/agy
 GATE_BUDGET = 55  # seconds the gate may take; it blocks when they run out (NFX-102)
 GATE_TIMEOUT = GATE_BUDGET + 5  # the hook's own limit: a hook that times out lets the call through
 MATCHER = "run_command|.*create_pull_request"  # shell calls and any create-PR tool (regex on the tool name)
+# agy's file tools (NFX-313 item 2: read_file, write_file, edit_file; view_file is hooks.md's name). The adapter
+# also checks a longer name the unanchored regex catches when it carries a path argument; others are left to agy.
+FILE_MATCHER = "read_file|view_file|write_file|edit_file"
+DENY_LIST_FILE = "deny-list.json"  # generated next to the adapter, hash-pinned as the fourth --expect entry
 MANUAL_DRIFT_LINE = (
     '- agy has no session-start hook. At the start of a session, run '
     '`python3 -B "{{NOUSFX_REPO}}/scripts/nousfx_sync.py" --check --summary --tools agy` (`python` on Windows). '
@@ -208,13 +214,26 @@ def sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def deny_list_text(state, home, SyncError, native=lambda p: p):
+    """deny-list.json for the adapter's file-tool check: the same Read and Edit deny rules Claude gets (minus the
+    deny.toml exclusions), as bare patterns, and the folders no file tool may touch (the state home)."""
+    lists = {"read": [], "edit": []}
+    for rule in nousfx_deny.wanted_rules(nousfx_deny.load_excludes(state, SyncError)):
+        tool, pattern = nousfx_deny._RULE.match(rule).groups()
+        lists["read" if tool == "Read" else "edit"].append(pattern.removeprefix("//**/"))
+    data = {"generated_by": "nousfx_sync; do not edit (the hook denies every call when it no longer matches)",
+            **lists, "no_access_dirs": [native(state)]}
+    return json.dumps(data, indent=2) + "\n"
+
+
 def hooks_text(adapter_path, python, hashes, drift=None, guard_path=None):
-    """hooks.json: run the adapter before every shell command (and optionally the SessionStart drift hook).
-    -I keeps PYTHONPATH from shadowing the stdlib. hashes (adapter, gate, parser) go into the command:
-    the adapter denies when a file no longer matches."""
+    """hooks.json: run the adapter before every shell command and file tool (and optionally the SessionStart
+    drift hook). -I keeps PYTHONPATH from shadowing the stdlib. hashes (adapter, gate, parser, deny list) go into
+    the command: the adapter denies when a file no longer matches."""
     hook = {"type": "command", "timeout": GATE_TIMEOUT,
             "command": f'{python} -I -B "{adapter_path}" --budget {GATE_BUDGET} --expect {",".join(hashes)}'}
-    cfg = {"nousfx-review-gate": {"PreToolUse": [{"matcher": MATCHER, "hooks": [hook]}]}}
+    cfg = {"nousfx-review-gate": {"PreToolUse": [{"matcher": MATCHER, "hooks": [hook]},
+                                                 {"matcher": FILE_MATCHER, "hooks": [dict(hook)]}]}}
     if guard_path:
         guard = {"type": "command", "timeout": GUARD_TIMEOUT, "command": f'{python} -I -B "{guard_path}" --format agy'}
         cfg["nousfx-device-guard"] = {"PreToolUse": [{"matcher": GUARD_MATCHER, "hooks": [guard]}]}
@@ -248,7 +267,8 @@ def plan_agy(repo, home, state, SyncError, python="python3", native=lambda p: p,
         if text is None:
             raise SyncError(f"missing agy gate source: {src}", 2)
         texts[name] = wanted[os.path.join(base, "hooks", name)] = text
-    hashes = [sha256(texts[name]) for name in (ADAPTER, *GATE_FILES)]
+    deny_list = wanted[os.path.join(base, "hooks", DENY_LIST_FILE)] = deny_list_text(state, home, SyncError, native)
+    hashes = [sha256(texts[name]) for name in (ADAPTER, *GATE_FILES)] + [sha256(deny_list)]
     drift = (native(os.path.join(base, "hooks", DRIFT_FILE)), native(repo), tools) if session_start else None
     wanted[os.path.join(base, "hooks.json")] = hooks_text(
         native(os.path.join(base, "hooks", ADAPTER)), python, hashes, drift=drift,
@@ -258,13 +278,17 @@ def plan_agy(repo, home, state, SyncError, python="python3", native=lambda p: p,
 
 def self_test(base, SyncError):
     """Run the written hook as agy would, with the command from hooks.json: a PR create in a repo on a wrong
-    branch must be denied by the branch rule, a harmless command must get no answer. A broken, missing or
-    always-allow adapter fails one of them."""
+    branch must be denied by the branch rule, a harmless command must get no answer, reading the review marker
+    (a deny deny.toml cannot drop) must be denied and reading a normal file must get no answer (NFX-318). A broken, missing or always-allow adapter
+    fails one of them."""
     try:
         with open(os.path.join(base, "hooks.json"), encoding="utf-8") as f:
-            command = json.load(f)["nousfx-review-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+            groups = json.load(f)["nousfx-review-gate"]["PreToolUse"]
+        command = groups[0]["hooks"][0]["command"]
+        if not any(g.get("matcher") == FILE_MATCHER and g["hooks"][0]["command"] == command for g in groups[1:]):
+            raise ValueError(f"no {FILE_MATCHER} group running the same adapter command")
         argv = [a.strip('"') for a in shlex.split(command, posix=os.name != "nt")]
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
         raise SyncError(f"agy gate self-test failed: cannot read the hook command from hooks.json ({e}).")
     with tempfile.TemporaryDirectory(prefix="nousfx-agy-selftest-") as d:
         # no inherited GIT_DIR and friends: run from a git hook they would point at another repo
@@ -275,8 +299,8 @@ def self_test(base, SyncError):
             if subprocess.run(["git", *git], cwd=d, capture_output=True, env=env).returncode:
                 raise SyncError("agy gate self-test could not create a temp git repo")
 
-        def run(command):
-            payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": command}}, "workspacePaths": [d]}
+        def run(command, tool="run_command", key="CommandLine"):
+            payload = {"toolCall": {"name": tool, "args": {key: command}}, "workspacePaths": [d]}
             try:
                 r = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True, timeout=60, env=env)
             except (OSError, subprocess.SubprocessError) as e:
@@ -287,9 +311,17 @@ def self_test(base, SyncError):
                 return r.returncode, "unreadable"
             return r.returncode, (out.get("decision"), out.get("reason", "")) if out else None
         blocked, allowed = run("gh pr create"), run("git status")
+        secret = run(os.path.join(d, ".git", "claude-review-ok"), "read_file", "Path")  # deny.toml cannot drop it
+        normal = run(os.path.join(d, "notes.txt"), "read_file", "Path")
     denied_by_branch_rule = (blocked[0] == 0 and isinstance(blocked[1], tuple) and blocked[1][0] == "deny"
                              and "/<JIRA-KEY>" in blocked[1][1])
     if not denied_by_branch_rule or allowed != (0, None):
         raise SyncError(f"agy gate self-test failed: PR create gave {blocked} (want a deny for the branch name), "
                         f"harmless command gave {allowed} (want (0, None)). Fix the adapter source and run "
                         f"sync again; --restore undoes the files a run wrote.")
+    secret_denied = (secret[0] == 0 and isinstance(secret[1], tuple) and secret[1][0] == "deny"
+                     and "claude-review-ok" in secret[1][1])
+    if not secret_denied or normal != (0, None):
+        raise SyncError(f"agy gate self-test failed: read_file of the review marker gave {secret} (want a deny), read_file of a "
+                        f"normal file gave {normal} (want (0, None)). Fix the adapter source and run sync again; "
+                        f"--restore undoes the files a run wrote.")

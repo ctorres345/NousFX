@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""agy PreToolUse hook: block a pull request create until a review is recorded.
+"""agy PreToolUse hook: block a pull request create until a review is recorded, keep agy's file tools off
+secret files, and make a review-gate waiver ask the user.
 
-    python3 -I -B agy_gate.py --expect <sha256 adapter>,<sha256 review-gate.py>,<sha256 pr_create_parser.py>
+    python3 -I -B agy_gate.py --expect <sha256 adapter>,<sha256 review-gate.py>,<sha256 pr_create_parser.py>,<sha256 deny-list.json>
 
 agy runs this before a shell command (tool run_command) or a create-PR tool and sends JSON on stdin:
   {"toolCall": {"name": "run_command", "args": {"CommandLine": "..."}}, "workspacePaths": ["/repo"], ...}
@@ -9,7 +10,18 @@ The folder a command runs in is not always sent, so every workspace path is chec
 folder-like argument (Cwd, WorkingDirectory ...) when agy sends one. The decision itself is made by the
 gate's plain `check` entry (review-gate.py, in this folder), the same one every non-Claude adapter uses.
 
-Integrity: sync writes the hashes of the three files into the hook command in hooks.json, which agy treats as
+File tools (NFX-318): read_file, view_file, write_file and edit_file (the names NFX-313 recorded on agy 1.5.18/1.5.20)
+are checked against deny-list.json, which sync generates next to this file from the same deny list Claude Code
+gets (scripts/nousfx_deny.py, honouring deny.toml). Reading or writing a secret file or a review gate file is a
+deny, so is writing a lockfile, writing into the plugin folder, and any file call under the NousFX state home.
+These calls never start a subprocess, so they stay fast. `cat .env` through run_command still passes, as in Claude.
+
+Waivers (NFX-318): a shell command that runs review-gate.py with --skip, --tier-override, --allow-branch or
+--via-skip gets "force_ask", so agy asks the user even after "always allow"; headless `agy -p` denies a force_ask
+by itself (NFX-313 item 5). --dangerously-skip-permissions skips force_ask, so the adapter walks its parent
+processes up to the agy CLI: when one carries that flag, or agy is not found, the waiver is a deny instead.
+
+Integrity: sync writes the hashes of the four files into the hook command in hooks.json, which agy treats as
 a sensitive file. A file that no longer matches is a deny, and so is a shell command that names the plugin
 folder (a model editing the gate to disarm it). An edited adapter could skip both checks; hooks.json still
 carries the hashes, and every sync run re-tests the installed hook.
@@ -22,25 +34,38 @@ A create-PR tool's `body` (or `Body`) argument goes to the gate through a temp f
 the gate also wants a `Review-Gate:` line for HEAD's tree in the PR body (NFX-85). Without one it denies.
 Exit code is always 0 once an answer is given; a crash makes agy error the call, which also blocks.
 """
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE = os.path.join(HERE, "review-gate.py")
 PARSER = os.path.join(HERE, "pr_create_parser.py")
+DENY_LIST = os.path.join(HERE, "deny-list.json")
+PLUGIN_DIR = os.path.dirname(HERE)
+# The file tools NFX-313 recorded (view_file is the name agy's hooks.md uses) and the deny list each one gets
+FILE_TOOLS = {"read_file": "read", "view_file": "read", "write_file": "edit", "edit_file": "edit"}
+# An argument naming the file a file tool works on (agy 1.5.18 sends Path)
+PATH_KEY = re.compile(r"(absolute_?)?path|file(_?path)?|target_?file", re.I)
+WAIVER_FLAGS = frozenset(("--skip", "--tier-override", "--allow-branch", "--via-skip"))
+WAIVER = re.compile(r"review-gate\.py.*--(skip|tier-override|allow-branch|via-skip)", re.S | re.I)
+# Flags only the gate takes; with these a command asks whatever the script is called (a copy, a glob, a link)
+GATE_ONLY_FLAGS = re.compile(r"--(tier-override|allow-branch|via-skip)\b|--mark\b.*--skip\b", re.S | re.I)
+SKIP_PERMISSIONS = "--dangerously-skip-permissions"
 TOTAL_SECONDS = 25  # one deadline for every check when hooks.json passes no --budget (an old one allows 30)
 # An argument naming the folder a command runs in (whole names only: IsDirect and RedirectOutput are not folders)
 FOLDER_KEY = re.compile(r"cwd|(work(ing)?_?)?(dir(ectory)?|folder)|location|path", re.I)
 MCP_CREATE = re.compile(r"create_pull_request", re.I)
 CREATE_CANDIDATE = re.compile(r"\bpr\b|pull", re.I)  # a command that might open a PR
 PLUGIN_FOLDER = re.compile(r"plugins[/\\]nousfx", re.I)  # where sync puts this hook and the gate
-GATE_WAIVER_FLAGS = frozenset(("--allow-branch", "--via-skip", "--skip", "--tier-override"))
 SAFE_UNQUOTED = frozenset("/.-_:@,+%")
 # GIT_DIR and friends would point git at another repo (or none) and hide the real one from the gate
 CLEAN_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -62,13 +87,15 @@ def shells_for(osname):
 
 
 def verify_files(argv):
-    """Deny unless this adapter, the gate and its parser match the hashes sync wrote into hooks.json."""
+    """Deny unless this adapter, the gate, its parser and the deny list match the hashes sync wrote into hooks.json."""
     if "--expect" not in argv[:-1]:
         raise Refused("Blocked: hooks.json carries no file hashes for the review gate. Run nousfx_sync again.")
     want = argv[argv.index("--expect") + 1].lower().split(",")
-    paths = (os.path.abspath(__file__), GATE, PARSER)
+    paths = (os.path.abspath(__file__), GATE, PARSER, DENY_LIST)
     if len(want) != len(paths):
-        raise Refused("Blocked: the review gate hashes in hooks.json are malformed. Run nousfx_sync again.")
+        hint = (" If sync already ran, restart agy: this session still holds the old hooks.json."
+                if len(want) == len(paths) - 1 else "")
+        raise Refused(f"Blocked: the review gate hashes in hooks.json are malformed. Run nousfx_sync again.{hint}")
     for path, expected in zip(paths, want):
         try:
             with open(path, "rb") as f:
@@ -150,8 +177,10 @@ def split_safe_gate_command(command):
 
 
 def is_own_gate_call(command):
-    """True only for `python3 -I -B <gate> <subcommand> ...` targeting the hash-verified review-gate.py
-    beside this adapter with `run-check --stamp`, `--mark` (without waiver flags), or `attest`."""
+    """"call" or "waiver" for `python3 -I -B <gate> <subcommand> ...` targeting the hash-verified review-gate.py
+    beside this adapter, else False. "call": `run-check --stamp`, `attest`, or `--mark` without a waiver flag.
+    "waiver": `--mark` with one, or the plain `--allow-branch`/`--via-skip` forms; main asks the user
+    (waiver_answer). The flags are read from the parsed tokens, so quoting (`--sk'ip'`) cannot hide one."""
     tokens = split_safe_gate_command(command)
     if not tokens or len(tokens) < 5:
         return False
@@ -173,21 +202,208 @@ def is_own_gate_call(command):
         return False
     sub = argv[4]
     if sub == "attest":
-        return len(argv) == 5
+        return "call" if len(argv) == 5 else False
     if sub == "run-check":
-        return argv[5:] == ["--stamp"]
+        return "call" if argv[5:] == ["--stamp"] else False
     if sub == "--mark":
-        if GATE_WAIVER_FLAGS & set(argv[5:]):
-            raise Refused("Blocked: review-gate waiver flags require explicit human approval and are not "
-                          "allowed through the agy gate hook yet.")
-        return True
+        return "waiver" if WAIVER_FLAGS & set(argv[5:]) else "call"
+    if sub in ("--allow-branch", "--via-skip"):
+        return "waiver"
     return False
 
 
-def read_call():
-    """(tools, command, folders, body) to check, or None when this hook is not meant for the tool.
+def has_waiver(command):
+    """Best effort for a gate that is not the plugin's (Claude's copy): the waiver pattern in the text as written
+    or as the shell would unquote it. A command the shell parser cannot read counts when it names the gate."""
+    try:
+        unquoted = " ".join(shlex.split(command))
+    except ValueError:
+        return "review-gate" in command.lower()
+    return any(p.search(t) for p in (WAIVER, GATE_ONLY_FLAGS) for t in (command, unquoted))
+
+
+def load_deny_list():
+    """{"read": [...], "edit": [...], "no_access_dirs": [...]} from deny-list.json (already hash-checked)."""
+    with open(DENY_LIST, encoding="utf-8") as f:
+        data = json.load(f)
+    for key in ("read", "edit", "no_access_dirs"):
+        if not isinstance(data.get(key), list) or not all(isinstance(x, str) and x for x in data[key]):
+            raise ValueError(f"deny-list.json has no list of strings under {key}")
+    return data
+
+
+def _fold(path):
+    """A path in one comparable form: normalised, forward slashes, lower case (macOS and Windows disks
+    ignore case, and matching too much only denies more)."""
+    folded = os.path.normpath(path).replace("\\", "/").lower()
+    return re.sub(r"^//[?.]/(unc/)?", "//" if folded.startswith(("//?/unc/", "//./unc/")) else "", folded)
+
+
+def name_hit(path, patterns):
+    """The first pattern (a file name glob, or a few path parts like gradle/dependency-locks/*.lockfile) that
+    matches the end of path, or None. Each part is matched alone, so a `*` never spans a folder."""
+    parts = [p for p in _fold(path).split("/") if p]
+    for pattern in patterns:
+        want = pattern.lower().split("/")
+        # each part also as it reads before a colon: a Windows stream (`x.pem::$DATA`) is the same file
+        if len(want) <= len(parts) and all(fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(a.split(":", 1)[0], b)
+                                           for a, b in zip(parts[-len(want):], want)):
+            return pattern
+    return None
+
+
+def under(path, folders):
+    """True when path is one of folders or inside one, by text or by file identity (another spelling of the same
+    folder: a symlink, a UNC or device path on Windows)."""
+    p = _fold(path)
+    folders = [*folders, *map(os.path.realpath, folders)]
+    if any(p == f or p.startswith(f.rstrip("/") + "/") for f in map(_fold, folders)):
+        return True
+    stats = []
+    for f in folders:
+        try:
+            stats.append(os.stat(f))
+        except OSError:
+            pass
+    current = path
+    while stats:
+        try:
+            st = os.stat(current)
+            if any(os.path.samestat(st, s) for s in stats):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return False
+
+
+def path_forms(value):
+    """The spellings a tool might read value as: as sent, trimmed, and a file:// URI as a path (percent-decoded,
+    with `/C:/` as `C:/`)."""
+    forms = [value, value.strip()]
+    m = re.match(r"\s*file://(localhost)?(.*?)\s*$", value, re.I | re.S)
+    if m:
+        path = m.group(2)
+        forms += [path, urllib.parse.unquote(path)]
+        forms += [f[1:] for f in forms[-2:] if re.match(r"/[a-z]:", f, re.I)]
+    return list(dict.fromkeys(f for f in forms if f))
+
+
+def file_paths(payload, args):
+    """Every absolute path a file tool call names, as given and with links resolved. Raises ValueError when
+    there is none or one cannot be read."""
+    found = [v for k, v in args.items() if PATH_KEY.fullmatch(k)]
+    if not found or not all(isinstance(v, str) and v.strip() for v in found):
+        raise ValueError("the file tool call names no file path")
+    cwd = payload.get("cwd")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd is not a folder name")
+    roots = payload.get("workspacePaths")
+    roots = [r for r in roots if isinstance(r, str) and r] if isinstance(roots, list) else []
+    bases = list(dict.fromkeys(([cwd] if cwd else []) + roots))  # agy may resolve against either: check all
+    out = []
+    for value in found:
+        for form in path_forms(value):
+            path = os.path.expanduser(form)
+            if os.path.isabs(path):
+                candidates = [path]
+            elif bases:
+                candidates = [os.path.join(b, path) for b in bases]
+            else:
+                raise ValueError(f"relative path {value!r} and no folder to resolve it from")
+            for c in candidates:
+                out += [os.path.abspath(c), os.path.realpath(c)]
+    return list(dict.fromkeys(out))
+
+
+def file_kind(name, args):
+    """"read" or "edit" for a file tool: one of FILE_TOOLS, or a longer name holding one (the matcher is an
+    unanchored regex, e.g. an MCP `fs_write_file`) that names a path. None for any other tool."""
+    if not isinstance(name, str):
+        return None
+    if name in FILE_TOOLS:
+        return FILE_TOOLS[name]
+    base = next((FILE_TOOLS[t] for t in FILE_TOOLS if t in name), None)
+    if base and isinstance(args, dict) and any(PATH_KEY.fullmatch(k) for k in args):
+        return "edit" if base == "edit" or re.search(r"write|edit", name, re.I) else "read"
+    return None
+
+
+def file_block(payload, kind, args):
+    """The reason to deny a file tool call, or None."""
+    deny_list = load_deny_list()
+    for path in file_paths(payload, args):
+        if under(path, deny_list["no_access_dirs"]):
+            return (f"Blocked: {path} is in the NousFX state folder, which agy's file tools may not touch. "
+                    "Change it by hand or through nousfx_sync.")
+        if kind == "edit" and under(path, [PLUGIN_DIR]):
+            return ("Blocked: this file belongs to the NousFX agy plugin. Change the sources in the nousfx repo "
+                    "and run nousfx_sync instead.")
+        hit = name_hit(path, deny_list[kind])
+        if hit:
+            what = "read" if kind == "read" else "change"
+            return (f"Blocked: agy may not {what} {path} (it matches {hit}, on the NousFX deny list for secrets, "
+                    "lockfiles and review gate files). Ask the user to do it by hand if it is really needed.")
+    return None
+
+
+def is_agy(args):
+    """True when a process command line is the agy CLI: `agy ...`, or an interpreter running a file named agy."""
+    head = args.split()[:2]
+    return any(re.fullmatch(r"agy(\.exe|\.js|\.cmd)?", os.path.basename(a), re.I) for a in head)
+
+
+def skip_permissions_ancestor():
+    """True when an ancestor process carries --dangerously-skip-permissions, False only when the walk reaches
+    the agy CLI and nothing up to it carries the flag, None when it cannot be told (Windows, no ps, no agy
+    found within a few levels, a ps error). agy may start the hook through a shell."""
+    if os.name == "nt":
+        return None
+    pid, seen = os.getppid(), set()
+    for _ in range(8):
+        if pid <= 0 or pid in seen:
+            return None
+        seen.add(pid)
+        try:
+            r = subprocess.run(["ps", "-ww", "-o", "ppid=", "-o", "args=", "-p", str(pid)], capture_output=True,
+                               text=True, timeout=3, env=CLEAN_ENV)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        line = r.stdout.strip()
+        if r.returncode != 0 or not line:
+            return None
+        ppid, _, args = line.partition(" ")
+        if SKIP_PERMISSIONS in args:
+            return True
+        if is_agy(args.strip()):
+            return False
+        try:
+            pid = int(ppid)
+        except ValueError:
+            return None
+    return None
+
+
+def waiver_answer(command, skip):
+    """force_ask for a review-gate waiver, or a deny when agy would skip the prompt or that cannot be told
+    (skip: skip_permissions_ancestor's answer)."""
+    if skip is False:
+        print(json.dumps({"decision": "force_ask",
+                          "reason": "This waives part of the review gate. Only the user may approve a waiver: "
+                                    f"{command[:300]}"}))
+        return 0
+    why = ("agy runs with --dangerously-skip-permissions, which skips the prompt" if skip
+           else "the hook cannot tell whether agy would ask the user")
+    return deny(f"Blocked: review-gate waivers need the user's approval, and {why}. Ask the user to run the "
+                "waiver in their own terminal.")
+
+
+def read_call(payload):
+    """(tools, command, folders, body, waiver) to check, or None when this hook is not meant for the tool.
     Raises ValueError on anything unreadable and Refused on a call that must not run."""
-    payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     call = payload["toolCall"]
     name = call["name"]
     if not isinstance(name, str):
@@ -201,7 +417,8 @@ def read_call():
     command = args.get("CommandLine") if shell else name
     if not isinstance(command, str) or not command.strip():
         raise ValueError("no command")
-    if shell and PLUGIN_FOLDER.search(command) and not is_own_gate_call(command):
+    own = shell and PLUGIN_FOLDER.search(command) and is_own_gate_call(command)
+    if shell and PLUGIN_FOLDER.search(command) and not own:
         raise Refused("Blocked: this command touches the review gate's own files. Change the sources in the "
                       "nousfx repo and run nousfx_sync instead.")
     workspaces = payload["workspacePaths"]
@@ -212,6 +429,14 @@ def read_call():
         raise ValueError("no usable workspace folder")
     folders = list(workspaces)
     candidate = not shell or bool(CREATE_CANDIDATE.search(command))
+    cwd = payload.get("cwd")  # the folder agy started in (NFX-313 item 7); a `cd x &&` inside is the gate's job
+    if cwd is not None:
+        if not isinstance(cwd, str):
+            raise ValueError("cwd is not a folder name")
+        if os.path.isdir(cwd):
+            folders.append(cwd)
+        elif cwd and candidate:
+            raise ValueError("cwd is not an existing folder")
     for key, value in args.items():
         if FOLDER_KEY.fullmatch(key) and value not in ("", None):
             folder = os.path.join(workspaces[0], value) if isinstance(value, str) else None  # absolute stays
@@ -220,7 +445,8 @@ def read_call():
             elif candidate:  # a folder that does not exist cannot run anything, but a create must not slip by
                 raise ValueError(f"argument {key} is not an existing folder")
     body = None if shell else next((args[k] for k in ("body", "Body") if isinstance(args.get(k), str)), None)
-    return (shells_for(os.name) if shell else (name,)), command, folders, body
+    waiver = own == "waiver" or (shell and not own and has_waiver(command))
+    return (shells_for(os.name) if shell else (name,)), command, folders, body, waiver
 
 
 def total_seconds(argv):
@@ -267,16 +493,30 @@ def run_checks(tools, command, folders, total, extra):
 def main(argv):
     try:
         verify_files(argv)
-        call = read_call()
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+        call = payload["toolCall"]
+        name = call["name"]
+        kind = file_kind(name, call.get("args"))
+        if kind:
+            args = call.get("args") or {}
+            if not isinstance(args, dict):
+                raise ValueError("tool arguments are not an object")
+            reason = file_block(payload, kind, args)
+            return deny(reason) if reason else 0
+        call = read_call(payload)
     except Refused as e:
         return deny(str(e))
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
         return deny(f"Blocked: the review gate could not read agy's tool call ({type(e).__name__}: {e}).")
     if call is None:
         return 0
-    tools, command, folders, body = call
+    tools, command, folders, body, waiver = call
     reason = first_block(tools, command, folders, total_seconds(argv), body)
-    return deny(reason) if reason else 0
+    if reason:
+        return deny(reason)
+    if waiver:
+        return waiver_answer(command, skip_permissions_ancestor())
+    return 0
 
 
 if __name__ == "__main__":
