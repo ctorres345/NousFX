@@ -14,13 +14,18 @@ session_report.py, so the file never sits in a worktree.
 Where each value comes from:
 - merge date, first commit, branch, body: `gh pr view N` (or --pr-json FILE, the same JSON).
 - key: --key, else the branch `<prefix>/<KEY>`. size: --size (the ticket's size label, `size-M` or `M`).
-- tier: the PR body's `Review-Tier: N` line.
 - rounds and findings fixed: findings.jsonl in the newest `<root>/<project>/reports/<date>-<KEY>/` folder.
+- tier: the PR body's `Review-Tier: N` line, read as claude/hooks/review-gate.py's body_tiers reads it (first readable line; test_ledger.py checks).
 - Gemini calls, Fable calls, cost, tokens: Claude Code transcripts ($NOUSFX_TRANSCRIPTS or ~/.claude/projects),
-  every line whose gitBranch is the PR's branch, and the subagent files of those sessions. Cost uses the same
-  list prices as scripts/usage-report.py: on a subscription plan it is a relative weight, not a bill.
+  every line whose gitBranch is the PR's branch, and the subagent files of those sessions. Only lines that hold the
+  branch are decoded, and only files written since the first commit (or 30 days before the merge when the PR has
+  no commit dates). A reply split over several lines counts once. Cost uses the same list prices as
+  scripts/usage-report.py (a copy, since each script ships alone; test_ledger.py checks they match; cache writes
+  at 1.25x input): on a subscription plan it is a relative weight, not a bill.
+- The report folder rules (root, project, dated folders, corrections) come from review-loop's session_report.py.
 A value that cannot be found stays empty, never guessed: a PR made in a cloud thread has no local transcript,
-so its cost columns are empty. Each gap prints one `ledger: warning:` line on stderr; the row is still written.
+so its cost columns are empty. Each gap prints one `ledger: warning:` line on stderr; the row is still written,
+also when a transcript format change breaks the parsing. An unexpected error prints one line, never a traceback.
 
 `summary` prints medians per review tier and per size label for rows merged in the last N weeks.
 
@@ -31,7 +36,6 @@ import argparse
 import csv
 import datetime
 import glob
-import io
 import json
 import os
 import re
@@ -40,14 +44,22 @@ import subprocess
 import sys
 import time
 
-KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,6}$")
-TIER_RE = re.compile(r"^\s*Review-Tier:\s*([0-3])\b", re.M)
+HERE = os.path.dirname(os.path.abspath(__file__))
+try:
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "review-loop", "scripts"))
+    import session_report as sr  # noqa: E402  (review-loop's folder is put on sys.path just above)
+except Exception as e:
+    print("ledger: cannot import review-loop's scripts/session_report.py (%s); run from the NousFX skill link" % e,
+          file=sys.stderr)
+    sys.exit(1)
+
+KEY_RE = sr.KEY_RE
+TIER_LINE = re.compile(r"^[ \t]*Review-Tier:(.*)$", re.I | re.M)
+TIER_VALUE = re.compile(r"[ \t]+([0-3])(?=[ \t]|$)")
 GEMINI_RE = re.compile(r"gemini-review/scripts/(argon_review|review)\.py")
 COLUMNS = ("date_merged", "key", "pr", "size", "tier", "review_rounds", "high_fixed", "med_fixed",
            "gemini_calls", "fable_calls", "cost_usd", "tokens", "minutes_to_merge")
 
-# Same table as scripts/usage-report.py (test_ledger.py checks they match): $/MTok input, output, cache read.
-# Cache writes are estimated at 1.25x input. Each script ships alone, so both copies stay.
 PRICES = {
     "fable": (10.0, 50.0, 0.25),
     "opus": (4.0, 20.0, 0.20),
@@ -65,44 +77,14 @@ def die(message, code=1):
     sys.exit(code)
 
 
-# ---- where things live ------------------------------------------------------------------------------------
-
-def report_root():
-    return os.path.realpath(os.path.expanduser(os.environ.get("NOUSFX_REPORT_ROOT") or "~/Releases"))
-
-
-def git(*args):
-    try:
-        r = subprocess.run(["git", *args], capture_output=True, text=True)
-    except OSError:
-        return ""
-    return r.stdout.strip() if r.returncode == 0 else ""
-
-
-def repo_paths():
-    """(top, common git dir), absolute; empty strings outside git."""
-    top = git("rev-parse", "--show-toplevel")
-    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-    return top, common
-
-
-def project_name(repo):
-    common = repo[1]
-    return os.path.basename(os.path.dirname(common.rstrip("/"))) if common else os.path.basename(os.getcwd())
-
-
 def inside_checkout(path, repo):
     target = os.path.realpath(path)
     top, common = repo
     for p in (top, common, os.path.dirname(common.rstrip("/")) if common else ""):
-        if p:
-            p = os.path.realpath(p)
-            if target == p or target.startswith(p + os.sep):
-                return True
+        if p and (target == os.path.realpath(p) or target.startswith(os.path.realpath(p) + os.sep)):
+            return True
     return False
 
-
-# ---- facts from the PR ------------------------------------------------------------------------------------
 
 def load_pr(args):
     if args.pr_json:
@@ -135,8 +117,12 @@ def first_commit_time(pr):
 
 
 def tier_from_body(body):
-    found = TIER_RE.findall(body or "")
-    return found[-1] if found else ""
+    """The first readable `Review-Tier:` line's tier, as CI reads it; empty when none."""
+    for m in TIER_LINE.finditer(body or ""):
+        v = TIER_VALUE.match(m.group(1))
+        if v:
+            return v.group(1)
+    return ""
 
 
 def key_from_branch(branch):
@@ -150,54 +136,27 @@ def size_label(value):
     return value.upper() if re.fullmatch(r"[A-Za-z]{1,4}", value) else ""
 
 
-# ---- facts from the review log -----------------------------------------------------------------------------
-
-def final_findings(rows):
-    """Each `Correction:` entry in the place of the one it corrects (same rule as session_report.py)."""
-    def same(row):
-        return tuple(row.get(f) for f in ("round", "kind", "reviewer", "id"))
-    out = []
-    for row in rows:
-        at = [i for i, old in enumerate(out) if same(old) == same(row)]
-        at = [i for i in at if out[i].get("problem") == row.get("problem")] or at
-        if at and str(row.get("reason")).startswith("Correction:"):
-            out[at[-1]] = row
-        else:
-            out.append(row)
-    return out
-
-
 def review_facts(project_dir, key):
     """{review_rounds, high_fixed, med_fixed} from the newest report folder for KEY; empty values when none."""
     empty = {"review_rounds": "", "high_fixed": "", "med_fixed": ""}
-    pattern = re.compile(r"^\d{4}-\d{2}-\d{2}-%s$" % re.escape(key))
+    if not key:
+        return empty
     parent = os.path.join(project_dir, "reports")
-    folders = sorted(d for d in os.listdir(parent) if pattern.match(d)) if os.path.isdir(parent) else []
-    paths = [os.path.join(parent, d, "findings.jsonl") for d in reversed(folders)]
+    paths = [os.path.join(parent, d, "findings.jsonl") for d in reversed(sr.dated_folders(parent, key))]
     path = next((p for p in paths if os.path.isfile(p)), None)
     if not path:
         warn("no findings.jsonl for %s: review rounds and findings fixed stay empty." % key)
         return empty
-    rows = []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and isinstance(row.get("round"), int):
-                rows.append(row)
-    full = [r["round"] for r in rows if r.get("kind") == "full"]
+    rows = [r for r in sr.read_jsonl(path) if isinstance(r, dict) and isinstance(r.get("round"), int)]
     if not rows:
         warn("findings.jsonl for %s holds no readable rounds: its columns stay empty." % key)
         return empty
-    fixed = [r for r in final_findings(rows) if r.get("outcome") == "fixed"]
+    full = [r["round"] for r in rows if r.get("kind") == "full"]
+    fixed = [r for r in sr.final_findings(rows) if r.get("outcome") == "fixed"]
     return {"review_rounds": str(max(full)) if full else "0",
             "high_fixed": str(sum(r.get("severity") == "high" for r in fixed)),
             "med_fixed": str(sum(r.get("severity") == "med" for r in fixed))}
 
-
-# ---- facts from the transcripts ----------------------------------------------------------------------------
 
 def family(model):
     for name in PRICES:
@@ -214,9 +173,13 @@ def cost(fam, u):
             + u.get("cache_read_input_tokens", 0) * p[2] + u.get("cache_creation_input_tokens", 0) * p[0] * 1.25) / 1e6
 
 
-def read_lines(path):
+def read_lines(path, needle=None):
+    """Each JSON object line of a transcript. With a needle, only lines holding it are decoded: most lines of most
+    files belong to other branches, and decoding them all would make after-merge slow."""
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
+            if needle and needle not in line:
+                continue
             try:
                 d = json.loads(line)
             except ValueError:
@@ -225,77 +188,80 @@ def read_lines(path):
                 yield d
 
 
+class Totals:
+    def __init__(self):
+        self.lines = self.usage = self.gemini = self.fable_agents = self.tokens = 0
+        self.cost = 0.0
+        self.seen = set()
+
+    def count(self, d):
+        """Add one transcript line. True when it is a Fable reply."""
+        self.lines += 1
+        msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+        if d.get("type") != "assistant":
+            return False
+        content = msg.get("content")
+        for b in content if isinstance(content, list) else ():
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash":
+                cmd = str((b.get("input") or {}).get("command") or "")
+                if GEMINI_RE.search(cmd) and "--check" not in cmd:
+                    self.gemini += 1
+        u = msg.get("usage")
+        if not isinstance(u, dict):
+            return False
+        key = (msg.get("id"), d.get("requestId"))
+        if msg.get("id"):
+            if key in self.seen:
+                return False
+            self.seen.add(key)
+        fam = family(msg.get("model"))
+        self.usage += 1
+        self.cost += cost(fam, u)
+        self.tokens += sum(int(u.get(k, 0) or 0) for k in ("input_tokens", "output_tokens",
+                                                          "cache_read_input_tokens", "cache_creation_input_tokens"))
+        return fam == "fable"
+
+
 def transcript_facts(branch, since):
     """{gemini_calls, fable_calls, cost_usd, tokens} for the lines on BRANCH; empty values when none are found.
 
     A main session counts line by line (its gitBranch); a subagent file counts whole when its session touched the
-    branch, or line by line otherwise. Files last written before `since` (the first commit, less a day) are skipped."""
+    branch, or line by line otherwise. Files last written before `since`, less a day, are skipped."""
     empty = {"gemini_calls": "", "fable_calls": "", "cost_usd": "", "tokens": ""}
     root = os.path.expanduser(os.environ.get("NOUSFX_TRANSCRIPTS") or "~/.claude/projects")
     if not branch or not os.path.isdir(root):
         warn("no local transcripts (%s): cost and call columns stay empty." % ("no branch" if not branch else root))
         return empty
     cutoff = since.timestamp() - 86400 if since else 0
-    files = [p for p in glob.glob(os.path.join(root, "*", "**", "*.jsonl"), recursive=True)
-             if os.path.getmtime(p) >= cutoff]
-    mains = [p for p in files if os.sep + "subagents" + os.sep not in p]
-    subs = [p for p in files if os.sep + "subagents" + os.sep in p]
-    seen, matched_sessions = set(), set()
-    totals = {"lines": 0, "usage": 0, "gemini": 0, "fable_agents": 0, "cost": 0.0, "tokens": 0}
 
-    def count(d, fable_hit):
-        msg = d.get("message") if isinstance(d.get("message"), dict) else {}
-        totals["lines"] += 1
-        if d.get("type") != "assistant":
-            return fable_hit
-        content = msg.get("content")
-        if isinstance(content, list):
-            for b in content:
-                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash":
-                    cmd = str((b.get("input") or {}).get("command") or "")
-                    if GEMINI_RE.search(cmd) and "--check" not in cmd:
-                        totals["gemini"] += 1
-        u = msg.get("usage")
-        if not isinstance(u, dict):
-            return fable_hit
-        key = (msg.get("id"), d.get("requestId"))
-        if msg.get("id") and key in seen:
-            return fable_hit
-        if msg.get("id"):
-            seen.add(key)
-        fam = family(msg.get("model"))
-        totals["usage"] += 1
-        totals["cost"] += cost(fam, u)
-        totals["tokens"] += sum(int(u.get(k, 0) or 0) for k in ("input_tokens", "output_tokens",
-                                                               "cache_read_input_tokens", "cache_creation_input_tokens"))
-        return fable_hit or fam == "fable"
-
+    def recent(paths):
+        return [p for p in paths if os.path.getmtime(p) >= cutoff]
+    mains = recent(glob.glob(os.path.join(root, "*", "*.jsonl")))
+    subs = recent(glob.glob(os.path.join(root, "*", "*", "subagents", "**", "*.jsonl"), recursive=True))
+    needle = json.dumps(branch)
+    totals, matched = Totals(), set()
     for path in mains:
-        sid = os.path.splitext(os.path.basename(path))[0]
-        for d in read_lines(path):
+        for d in read_lines(path, needle):
             if d.get("gitBranch") == branch:
-                matched_sessions.add((os.path.dirname(path), sid))
-                count(d, False)
+                matched.add(os.path.splitext(path)[0])
+                totals.count(d)
     for path in subs:
-        session_dir = os.path.dirname(os.path.dirname(path))  # <project>/<sid>/subagents/x.jsonl
-        whole = (os.path.dirname(session_dir), os.path.basename(session_dir)) in matched_sessions
-        fable_hit = False
-        for d in read_lines(path):
+        session = path[:path.rindex(os.sep + "subagents" + os.sep)]
+        whole = session in matched
+        fable = False
+        for d in read_lines(path, None if whole else needle):
             if whole or d.get("gitBranch") == branch:
-                fable_hit = count(d, fable_hit)
-        totals["fable_agents"] += fable_hit
-    if not totals["lines"]:
+                fable = totals.count(d) or fable
+        totals.fable_agents += fable
+    if not totals.lines:
         warn("no local transcript for branch %s (a cloud thread?): cost and call columns stay empty." % branch)
         return empty
-    gemini, fable = str(totals["gemini"]), str(totals["fable_agents"])
-    if not totals["usage"]:
+    calls = {"gemini_calls": str(totals.gemini), "fable_calls": str(totals.fable_agents)}
+    if not totals.usage:
         warn("transcript lines for %s carry no usage (format changed?): cost columns stay empty." % branch)
-        return dict(empty, gemini_calls=gemini, fable_calls=fable)
-    return {"gemini_calls": gemini, "fable_calls": fable,
-            "cost_usd": "%.2f" % totals["cost"], "tokens": str(totals["tokens"])}
+        return dict(empty, **calls)
+    return dict(calls, cost_usd="%.2f" % totals.cost, tokens=str(totals.tokens))
 
-
-# ---- the ledger file ---------------------------------------------------------------------------------------
 
 class Lock:
     """An exclusive lock on <ledger>.lock, so two merges at once never drop a row. Waits up to 30 s."""
@@ -349,24 +315,19 @@ def write_row(path, row):
     with Lock(path):
         rows = [r for r in read_rows(path) if r.get("pr") != row["pr"]] + [row]
         rows.sort(key=lambda r: (r.get("date_merged") or "", r.get("pr") or ""))
-        buf = io.StringIO()
-        w = csv.DictWriter(buf, fieldnames=COLUMNS, extrasaction="ignore", lineterminator="\n")
-        w.writeheader()
-        for r in rows:
-            w.writerow({c: r.get(c) or "" for c in COLUMNS})
         tmp = "%s.%d.tmp" % (path, os.getpid())
         with open(tmp, "w", newline="", encoding="utf-8") as f:
-            f.write(buf.getvalue())
+            w = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore", lineterminator="\n")
+            w.writeheader()
+            w.writerows(rows)
         os.replace(tmp, path)
 
-
-# ---- commands ----------------------------------------------------------------------------------------------
 
 def cmd_add(args):
     if args.key and not KEY_RE.match(args.key):
         die("--key must look like NFX-359.", 2)
-    repo = repo_paths()
-    project_dir = os.path.join(report_root(), project_name(repo))
+    repo = sr.repo_paths()
+    project_dir = os.path.join(sr.report_root(), sr.project_name(repo))
     if inside_checkout(project_dir, repo):
         die("the ledger folder %s is inside a git checkout. Set NOUSFX_REPORT_ROOT outside it." % project_dir, 2)
     pr = load_pr(args)
@@ -388,10 +349,11 @@ def cmd_add(args):
         warn("no Review-Tier line in the PR body: the tier stays empty.")
     if not merged:
         warn("no merge time: the date and minutes stay empty.")
-    row.update(review_facts(project_dir, key) if key else {"review_rounds": "", "high_fixed": "", "med_fixed": ""})
+    row.update(review_facts(project_dir, key))
     try:
-        row.update(transcript_facts(branch, first))
-    except (OSError, ValueError, TypeError, AttributeError) as e:  # a format change must not lose the row
+        since = first or (merged - datetime.timedelta(days=30) if merged else None)
+        row.update(transcript_facts(branch, since))
+    except (OSError, ValueError, TypeError, AttributeError) as e:
         warn("could not read the transcripts (%s): cost and call columns stay empty." % e)
     path = os.path.join(project_dir, "ledger.csv")
     try:
@@ -417,8 +379,8 @@ def median(values):
 
 
 def cmd_summary(args):
-    project = args.project or project_name(repo_paths())
-    path = os.path.join(report_root(), project, "ledger.csv")
+    project = args.project or sr.project_name(sr.repo_paths())
+    path = os.path.join(sr.report_root(), project, "ledger.csv")
     rows = read_rows(path)
     since = (datetime.date.today() - datetime.timedelta(weeks=args.weeks)).isoformat()
     rows = [r for r in rows if (r.get("date_merged") or "") >= since]
@@ -426,10 +388,10 @@ def cmd_summary(args):
     if not rows:
         return 0
     stats = ("review_rounds", "high_fixed", "med_fixed", "gemini_calls", "fable_calls", "cost_usd", "minutes_to_merge")
-    head = "| %s | PRs | %s |" % ("{}", " | ".join(s.replace("_", " ") for s in stats))
-    for label, field in (("tier", "tier"), ("size", "size")):
-        print("\nMedians by %s:" % label)
-        print(head.format(label))
+    names = " | ".join(s.replace("_", " ") for s in stats)
+    for field in ("tier", "size"):
+        print("\nMedians by %s:" % field)
+        print("| %s | PRs | %s |" % (field, names))
         print("|" + "---|" * (len(stats) + 2))
         groups = {}
         for r in rows:
@@ -458,7 +420,5 @@ def main(argv):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv))
-    except SystemExit:
-        raise
-    except Exception as e:  # never a traceback in after-merge: one warning line, exit 1
+    except Exception as e:
         die("unexpected error, no row written: %s: %s" % (type(e).__name__, e))

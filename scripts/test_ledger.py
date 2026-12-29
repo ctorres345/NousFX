@@ -77,7 +77,6 @@ class Base(unittest.TestCase):
              "problem": "b", "outcome": "rejected", "reason": "not real"},
             {"key": key, "round": 2, "kind": "full", "reviewer": "reviewer-high", "id": "M2", "severity": "med",
              "problem": "c", "outcome": "fixed", "reason": ""},
-            # a correction turns M1 into a fixed med
             {"key": key, "round": 1, "kind": "full", "reviewer": "reviewer-high", "id": "M1", "severity": "med",
              "problem": "b", "outcome": "fixed", "reason": "Correction: it was real"},
             {"key": key, "round": 3, "kind": "delta", "reviewer": "reviewer-high", "id": None, "severity": None,
@@ -91,14 +90,13 @@ class Base(unittest.TestCase):
             {"type": "user", "gitBranch": BRANCH, "message": {"content": "go"}},
             assistant("claude-opus-5-6", {"input_tokens": 1000, "output_tokens": 500}, "m1",
                       tools=[bash("python3 -I -B ~/.agents/skills/gemini-review/scripts/review.py --allow-list abc")]),
-            assistant("claude-opus-5-6", {"input_tokens": 1000, "output_tokens": 500}, "m1"),  # duplicate id: once
+            assistant("claude-opus-5-6", {"input_tokens": 1000, "output_tokens": 500}, "m1"),
             assistant("claude-opus-5-6", {"input_tokens": 0, "output_tokens": 0}, "m2",
                       tools=[bash("python3 -I -B ~/.agents/skills/gemini-review/scripts/argon_review.py --check")]),
             assistant("claude-opus-5-6", {"input_tokens": 9999999, "output_tokens": 0}, "other", branch="cesar/NFX-1"),
             "not json",
         ]
         self.write_jsonl(os.path.join(self.transcripts, project, sid + ".jsonl"), main)
-        # a Fable subagent of that session, whose lines carry no branch
         fable = [{"type": "assistant", "requestId": "rf", "message": {"id": "f1", "model": "claude-fable-5-2",
                                                                          "usage": {"input_tokens": 100000}}}]
         self.write_jsonl(os.path.join(self.transcripts, project, sid, "subagents", "agent-a.jsonl"), fable)
@@ -129,10 +127,10 @@ class Add(Base):
         self.assertEqual(tuple(row), mod.COLUMNS)
         for col in mod.COLUMNS:
             self.assertNotEqual(row[col], "", col)
-        # opus 1000 in + 500 out = 0.004 + 0.010; fable 100000 in = 1.0
+        opus, fable = (1000 * 4.0 + 500 * 20.0) / 1e6, 100000 * 10.0 / 1e6
         self.assertEqual(row, {"date_merged": TODAY.isoformat(), "key": "NFX-359", "pr": "401", "size": "M",
                                "tier": "2", "review_rounds": "2", "high_fixed": "1", "med_fixed": "2",
-                               "gemini_calls": "1", "fable_calls": "1", "cost_usd": "1.01", "tokens": "101500",
+                               "gemini_calls": "1", "fable_calls": "1", "cost_usd": "%.2f" % (opus + fable), "tokens": "101500",
                                "minutes_to_merge": "150"})
         r = self.add(pr_json(body="Review-Tier: 3 (gate)"), "--size", "L")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -179,9 +177,22 @@ class Add(Base):
         self.assertEqual(r.returncode, 2)
         self.assertFalse(os.path.exists(os.path.join(ROOT, "tmp-ledger")))
 
-    def test_prices_match_usage_report(self):
+    def test_prices_and_cost_match_usage_report(self):
         usage = load(os.path.join(ROOT, "scripts", "usage-report.py"), "usage_report")
-        self.assertEqual(load(SCRIPT, "ledger").PRICES, usage.PRICES)
+        ledger = load(SCRIPT, "ledger")
+        self.assertEqual(ledger.PRICES, usage.PRICES)
+        u = {"input_tokens": 123, "output_tokens": 456, "cache_read_input_tokens": 789,
+             "cache_creation_input_tokens": 1011}
+        for model in ("claude-fable-5-2", "claude-opus-5-6", "claude-haiku-5-5", "gpt-x"):
+            self.assertEqual(ledger.cost(ledger.family(model), u), usage.cost(usage.family(model), u), model)
+
+    def test_tier_is_read_like_the_gate_reads_it(self):
+        gate = load(os.path.join(ROOT, "claude", "hooks", "review-gate.py"), "review_gate")
+        ledger = load(SCRIPT, "ledger")
+        for body in ("Review-Tier: 2 (hooks)", "  review-tier: 3", "x\nReview-Tier: 1 override: computed 2, why\n",
+                     "Review-Tier: 0\nReview-Tier: 3", "no line"):
+            tiers = gate.body_tiers(body)
+            self.assertEqual(ledger.tier_from_body(body), str(tiers[0][1]) if tiers else "", body)
 
     def test_after_merge_runs_it_and_never_blocks_on_it(self):
         with open(SKILL, encoding="utf-8") as f:
@@ -221,7 +232,6 @@ class NoTranscript(Base):
 class Summary(Base):
     def test_summary_prints_medians_by_tier_and_size(self):
         rows = [
-            # tier, size, rounds, cost, minutes
             ("2", "M", "2", "1.00", "60"),
             ("2", "M", "4", "3.00", "120"),
             ("3", "L", "5", "10.00", "600"),
@@ -244,7 +254,6 @@ class Summary(Base):
         out = r.stdout
         self.assertIn("4 PRs merged", out)
         tier_part, size_part = out.split("Medians by size:")
-        # columns: name | PRs | rounds | high | med | gemini | fable | cost | minutes
         self.assertIn("| 2 | 2 | 3 | - | - | - | - | 2 | 90 |", tier_part)
         self.assertIn("| 3 | 2 | 4 | - | - | - | - | 10 | 450 |", tier_part)
         self.assertIn("| M | 3 | 3 | - | - | - | - | 2 | 120 |", size_part)
