@@ -1,0 +1,6 @@
+{
+  "commands": [
+    "python3 -B claude/skills/review-loop/scripts/test_tier.py",
+    "grep -n \"/via check\" claude/skills/review-loop/SKILL.md"
+  ]
+}

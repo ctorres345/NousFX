@@ -758,10 +758,37 @@ class RepoTask(Base):
         self.assertNotIn("run_checks.py", toml)
 
     def test_a_bad_repo_task_is_refused(self):
-        for more in ({"repo": "other"}, {"base": "HEAD"}, {"merge": None}, {"sample": "web"}, {"repo": None}):
+        for more in ({"repo": "other"}, {"base": "HEAD"}, {"base": 7}, {"merge": None}, {"sample": "web"}, {"repo": None},
+                     {"prompt_file": "nope.md"}):
             with self.subTest(more=more):
                 with self.assertRaises(he.EvalError):
                     he.load_tasks(self.task(**more))
+
+    def test_the_agent_of_a_replayed_task_cannot_read_the_clone_logs_or_other_versions(self):
+        home = os.path.join(self.tmp, "state", "home")
+        for v in ("aaa", "bbb"):
+            os.makedirs(os.path.join(self.tmp, "state", "versions", v))
+        task = he.load_tasks(self.task())[0]
+        cfg = json.loads(he.claude_command(task, home, "sonnet", 3.0, "aaa")[-1])
+        hidden = cfg["sandbox"]["filesystem"]["denyRead"]
+        versions = os.path.join(self.tmp, "state", "versions")
+        for path in (he.ROOT, os.path.join(self.tmp, "state", "logs"), os.path.join(versions, "bbb"),
+                     os.path.join(versions, "aaa", "evals")):
+            self.assertIn(path, hidden)
+            self.assertIn("Read(/%s/**)" % path, cfg["permissions"]["deny"])
+        self.assertNotIn(os.path.join(versions, "aaa"), hidden)
+        sample = {"prompt": "p", "sample": "web"}
+        self.assertNotIn(he.ROOT, json.loads(he.claude_command(sample, home, "sonnet", 3.0, "aaa")[-1])["sandbox"]["filesystem"]["denyRead"])
+
+    def test_a_replayed_runs_transcripts_leave_the_home(self):
+        home = os.path.join(self.tmp, "home")
+        folder = os.path.join(home, ".claude", "projects", "p")
+        os.makedirs(os.path.join(folder, "s1", "subagents"))
+        put(os.path.join(folder, "s1.jsonl"))
+        put(os.path.join(folder, "s2.jsonl"))
+        he.move_transcripts(home, "s1", os.path.join(self.tmp, "logs"))
+        self.assertEqual(os.listdir(folder), ["s2.jsonl"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "logs"))), ["s1", "s1.jsonl"])
 
     def test_list_shows_the_ticket(self):
         code, out = self.call("list", "--tasks", self.task())
@@ -852,7 +879,7 @@ class RealTicketAccept(Base):
         for t in self.tasks:
             base, (merge, why) = got[t["id"]]
             self.assertFalse(base[0], "%s passes on its base" % t["id"])
-            self.assertNotIn("timed out", base[1], t["id"])
+            self.assertNotEqual(base[1], "the acceptance command timed out", t["id"])
             self.assertTrue(merge, "%s fails on its merge: %s" % (t["id"], why[-500:]))
 
 

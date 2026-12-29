@@ -54,6 +54,8 @@ The three tasks above passed 27 of 27 runs, so they cannot show that a change he
 
 **No answer in the copy.** The copy holds the files of `base` in one new commit, with no history, and its origin holds the same commit: no later commit, PR or test is reachable from it. Its `.nousfx/project.toml` keeps everything but `[check]`, which becomes the task's own suite so the gate can run it in time.
 
+**What the agent cannot read.** For a replayed task the run also hides, from the shell and the file tools: this clone (later commits, the merged code, the hidden tests in `tasks/real/`), the eval's logs and results, every other unpacked version, and the history parts of the version under test (`evals`, `CHANGELOG.md`, `changelog.d`). Each run's transcript moves to its log folder when the run ends, so the next run of the same task cannot read it. `GH_*` and `GITHUB_*` variables are dropped.
+
 **The answer in the harness.** The harness under test is newer than every base, so its installed hooks and skills (`~/.claude` in the run, and the unpacked version) can hold the merged code. Runs cannot hide them: the agent runs those scripts. Instead, a run whose transcript reads an installed copy of a file the PR changed (Read, Grep or Glob, or `cat`, `sed`, `grep` and the like in the shell) gets `read installed <file>` in its `note`. Look at those runs by hand before you trust a pass.
 
 **Selection rule.** Written before any scored run. A ticket is used when:
@@ -70,6 +72,8 @@ The three tasks above passed 27 of 27 runs, so they cannot show that a change he
 ```bash
 python3 -B scripts/harness_eval.py run --label calib --harness main --weekly-percent N --only nfx-120 ...
 ```
+
+Calibration week: the week of 2027-01-04 (Cesar left the pick to the thread on 2026-12-29; NFX-356 and NFX-357 have no week yet and come after this set).
 
 Dropped after calibration: none yet.
 

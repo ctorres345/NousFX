@@ -76,7 +76,7 @@ def default_state():
 
 def plain_env():
     """The environment without Claude, API or git settings of this session or this machine, so runs do not depend on them."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "NOUSFX", "VIA_", "GIT_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "NOUSFX", "VIA_", "GIT_", "GH_", "GITHUB_"))}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
     return env
 
@@ -93,16 +93,21 @@ def load_tasks(folder, only=()):
     for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
         with open(path, encoding="utf-8") as f:
             t = json.load(f)
-        if "prompt_file" in t and "prompt" not in t:
-            with open(os.path.join(folder, t["prompt_file"]), encoding="utf-8") as f:
-                t["prompt"] = f.read().strip()
+        if "prompt_file" in t:
+            if "prompt" in t:
+                raise EvalError("%s: give prompt or prompt_file, not both" % path)
+            try:
+                with open(os.path.join(folder, t["prompt_file"]), encoding="utf-8") as f:
+                    t["prompt"] = f.read().strip()
+            except OSError as e:
+                raise EvalError("%s: cannot read prompt_file: %s" % (path, e.strerror))
         missing = {"id", "prompt", "check", "accept", "gate"} - set(t)
         if "sample" not in t:
             missing |= {"repo", "base", "merge"} - set(t) if "repo" in t else {"sample (or repo, base and merge)"}
         if missing:
             raise EvalError("%s: missing %s" % (path, ", ".join(sorted(missing))))
-        if "repo" in t and (t["repo"] != "nousfx" or "sample" in t
-                            or not all(re.fullmatch(r"[0-9a-f]{40}", t.get(k, "")) for k in ("base", "merge"))):
+        shas_ok = all(isinstance(t.get(k), str) and re.fullmatch(r"[0-9a-f]{40}", t[k]) for k in ("base", "merge"))
+        if "repo" in t and (t["repo"] != "nousfx" or "sample" in t or not shas_ok):
             raise EvalError("%s: a repo task takes repo \"nousfx\", a full base and merge sha, and no sample" % path)
         if t["gate"] not in ("allow", "block"):
             raise EvalError("%s: gate must be allow or block" % path)
@@ -353,11 +358,23 @@ def restore_git(repo, state):
         raise BadCopy(str(e))
 
 
-def run_settings(home):
+def hidden_paths(home, sha):
+    """What a replayed task's agent must not read: this clone (later commits, the merged code, the hidden tests in
+    evals/harness/tasks/real), the eval's logs, results and old transcripts, other unpacked versions, and the parts of the
+    version under test that only record history. The parts the installed harness runs from stay readable (NFX-358)."""
+    state = os.path.dirname(home)
+    out = [ROOT, os.path.join(state, "logs"), os.path.join(state, "results")]
+    versions = os.path.join(state, "versions")
+    out += [os.path.join(versions, v) for v in (os.listdir(versions) if os.path.isdir(versions) else []) if v != sha]
+    out += [os.path.join(versions, sha, p) for p in ("evals", "CHANGELOG.md", "changelog.d", ".git")]
+    return [p for p in out if not os.path.realpath(home).startswith(os.path.realpath(p).rstrip(os.sep) + os.sep)]
+
+
+def run_settings(home, hidden=()):
     """Settings for one run. The shell can write only in the repo copy, and `~` in it is the eval home: the skills name
     ~/.claude and ~/.agents, which must be the version under test and not the live setup."""
     real = nousfx_sync.user_home()
-    live = [os.path.join(real, ".claude"), os.path.join(real, ".agents")]
+    live = [os.path.join(real, ".claude"), os.path.join(real, ".agents")] + list(hidden)
     return {
         "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
                     "failIfUnavailable": True, "filesystem": {"denyRead": live}},
@@ -367,9 +384,10 @@ def run_settings(home):
     }
 
 
-def claude_command(task, home, model, budget):
+def claude_command(task, home, model, budget, sha=""):
+    hidden = hidden_paths(home, sha) if "repo" in task else ()
     return ["claude", "-p", task["prompt"], "--output-format", "json", "--model", model, "--permission-mode", "acceptEdits",
-            "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home))]
+            "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home, hidden))]
 
 
 class Live:
@@ -502,6 +520,15 @@ def installed_reads(home, session, task):
     return sorted(found)
 
 
+def move_transcripts(home, session, dest):
+    """Move one run's transcripts out of the eval home, where the next run of the same task could read this attempt."""
+    if not session:
+        return
+    os.makedirs(dest, exist_ok=True)
+    for path in glob.glob(os.path.join(glob.escape(home), ".claude", "projects", "*", glob.escape(session) + "*")):
+        shutil.move(path, os.path.join(dest, os.path.basename(path)))
+
+
 def gate_result(home, repo, tmp):
     """allow or block: what the version's own gate says to a PR whose body holds the lines `attest` prints. It is contained,
     since `attest` can run the project's check command. The skills in the home are links into the unpacked versions, so it may
@@ -614,7 +641,7 @@ def run_task(task, n, args, home, sha, prefix, logs):
         repo = make_repo(task, tmp, prefix)
         state = git_state(repo)
         start = time.monotonic()
-        data, note = run_claude(claude_command(task, home, args.model, args.budget), repo, clean_env(home), args.timeout)
+        data, note = run_claude(claude_command(task, home, args.model, args.budget, sha), repo, clean_env(home), args.timeout)
         seconds = round(time.monotonic() - start)
         gate, gate_why, diff = "", "", ""
         try:
@@ -629,6 +656,8 @@ def run_task(task, n, args, home, sha, prefix, logs):
         session = data.get("session_id", "")
         rounds = "" if note == "timeout" else review_rounds(home, session)
         leaked = installed_reads(home, session, task)
+        if "repo" in task:
+            move_transcripts(home, session, os.path.join(logs, "transcripts"))
         tokens = sum(u.get(k, 0) for u in usage for k in TOKEN_KEYS)
         if not tokens and note != "timeout":
             raise EvalError("claude reported no token usage for %s" % task["id"])

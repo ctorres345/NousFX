@@ -1,0 +1,5 @@
+{
+  "commands": [
+    "python3 -B claude/skills/review-loop/scripts/test_testfail.py"
+  ]
+}

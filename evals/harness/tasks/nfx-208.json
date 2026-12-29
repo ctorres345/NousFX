@@ -1,0 +1,11 @@
+{
+  "id": "nfx-208",
+  "ticket": "NFX-208",
+  "repo": "nousfx",
+  "base": "0245037b3c000c0c85e4d53147360aa87cd8e891",
+  "merge": "7fcec9f27afa509ddf4079b01ef89bf002c092f8",
+  "prompt_file": "real/nfx-208/prompt.md",
+  "check": "python3 -B claude/skills/review-loop/scripts/test_prove.py && python3 -B scripts/test_ticket_check.py",
+  "accept": "python3 -B {task_dir}/real_ticket_accept.py {repo} {task_dir}/real/nfx-208",
+  "gate": "allow"
+}

@@ -1,0 +1,6 @@
+{
+  "commands": [
+    "python3 -B claude/skills/review-loop/scripts/test_prove.py",
+    "python3 -B scripts/test_review_loop_split.py"
+  ]
+}
