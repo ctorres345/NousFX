@@ -791,7 +791,18 @@ class RepoTask(Base):
         put(os.path.join(state, he.REPOS_FILE), json.dumps({"app": app}))
         cfg = json.loads(he.claude_command(dict(task, repo="app"), home, "sonnet", 3.0, "a" * 40)[-1])
         self.assertIn(app, cfg["sandbox"]["filesystem"]["denyRead"])
-        self.assertIn(os.path.dirname(he.ROOT), cfg["sandbox"]["filesystem"]["denyRead"], "other clones beside this one")
+        hidden = cfg["sandbox"]["filesystem"]["denyRead"]
+        parent = os.path.dirname(he.ROOT)
+        if not any((os.path.realpath(n) + os.sep).startswith(os.path.realpath(parent) + os.sep)
+                   for n in (home, he.nousfx_sync.user_home(), tempfile.gettempdir())):
+            self.assertIn(parent, hidden, "other clones beside this one")
+        with mock.patch.object(he, "ROOT", os.path.join(tempfile.gettempdir(), "x", "NousFX")), \
+                mock.patch.object(he.nousfx_sync, "user_home", return_value=os.path.join(self.tmp, "u")):
+            put(os.path.join(state, he.REPOS_FILE), json.dumps({"app": os.path.join(self.tmp, "u", "app")}))
+            hidden = he.hidden_paths(home, "a" * 40, dict(task, repo="app"))
+        self.assertIn(os.path.join(tempfile.gettempdir(), "x"), hidden)
+        for needed in (tempfile.gettempdir(), os.path.join(self.tmp, "u"), self.tmp):
+            self.assertNotIn(needed, hidden, "holds the copy, node or the eval home")
         sample = {"prompt": "p", "sample": "web"}
         self.assertNotIn(he.ROOT, json.loads(he.claude_command(sample, home, "sonnet", 3.0, "aaa")[-1])["sandbox"]["filesystem"]["denyRead"])
 

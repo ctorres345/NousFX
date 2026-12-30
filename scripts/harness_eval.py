@@ -407,7 +407,14 @@ def hidden_paths(home, sha, task):
     versions = os.path.join(state, "versions")
     out += [os.path.join(versions, v) for v in (os.listdir(versions) if os.path.isdir(versions) else []) if v != sha]
     out += [os.path.join(versions, sha, p) for p in ("evals", "CHANGELOG.md", "changelog.d", ".git")]
-    return [p for p in out if not os.path.realpath(home).startswith(os.path.realpath(p).rstrip(os.sep) + os.sep)]
+    # Never a folder that holds what the run needs: the eval home, the user's home (node, npm and their caches) or the
+    # temp folder that holds the copy, the agent's only writable place.
+    needed = [os.path.realpath(p) for p in (home, nousfx_sync.user_home(), tempfile.gettempdir())]
+
+    def holds_needed(p):
+        p = os.path.realpath(p).rstrip(os.sep) + os.sep
+        return any((n + os.sep).startswith(p) for n in needed)
+    return [p for p in out if not holds_needed(p)]
 
 
 def run_settings(home, hidden=()):
@@ -654,25 +661,29 @@ def run_task(task, n, args, home, sha, prefix, logs):
         tmp = os.path.realpath(tmp)
         repo = make_repo(task, tmp, prefix)
         state = git_state(repo)
-        start = time.monotonic()
-        data, note = run_claude(claude_command(task, home, args.model, args.budget, sha), repo, clean_env(home), args.timeout)
-        seconds = round(time.monotonic() - start)
-        gate, gate_why, diff = "", "", ""
         try:
-            repo = take_away(repo, tmp)
-            restore_git(repo, state)
-            gate, gate_why = gate_result(home, repo, tmp)
-            diff = changes(repo, tmp)
-            ok, why = accept(task, repo)
-        except BadCopy as e:
-            ok, why = False, str(e)
-        usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
-        session = data.get("session_id", "")
-        try:
+            start = time.monotonic()
+            data, note = run_claude(claude_command(task, home, args.model, args.budget, sha), repo, clean_env(home),
+                                    args.timeout)
+            seconds = round(time.monotonic() - start)
+            gate, gate_why, diff = "", "", ""
+            try:
+                repo = take_away(repo, tmp)
+                restore_git(repo, state)
+                gate, gate_why = gate_result(home, repo, tmp)
+                diff = changes(repo, tmp)
+                ok, why = accept(task, repo)
+            except BadCopy as e:
+                ok, why = False, str(e)
+            usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
+            session = data.get("session_id", "")
             rounds = "" if note == "timeout" else review_rounds(home, session)
         finally:
-            if "repo" in task:
-                move_transcripts(home, os.path.join(logs, "transcripts"))
+            if "repo" in task:  # also after a timeout, an error or Ctrl-C: the next run must not read this one
+                try:
+                    move_transcripts(home, os.path.join(logs, "transcripts"))
+                except OSError as e:
+                    print("could not move the transcripts of %s out of the eval home: %s" % (task["id"], e), file=sys.stderr)
         tokens = sum(u.get(k, 0) for u in usage for k in TOKEN_KEYS)
         if not tokens and note != "timeout":
             raise EvalError("claude reported no token usage for %s" % task["id"])
