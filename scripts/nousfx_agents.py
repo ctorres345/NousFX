@@ -102,6 +102,11 @@ def assemble(name, variant, shared, error):
     if body.count(VARIANT_MARK) != 1:
         raise error(f"agent {name}: {FAMILY_SHARED} needs the line `{VARIANT_MARK.strip()}` once, "
                     "followed by a blank line", 2)
+    keys = [{l.split(":", 1)[0] for l in part.split("\n")[1:] if ":" in l and not l[:1].isspace()}
+            for part in (front, shared_front)]
+    both = sorted(keys[0] & keys[1])
+    if both:
+        raise error(f"agent {name}: {', '.join(both)} set in both the agent and {FAMILY_SHARED}", 2)
     extra = extra.strip("\n")
     body = body.replace(VARIANT_MARK, extra + "\n\n" if extra else "")
     return front + "\n" + shared_front[len("---\n"):] + "\n---\n" + body

@@ -236,6 +236,14 @@ class ReviewerVariants(AgentBase):
         self.assertIn("variant text", r.stderr)
         self.assertEqual(self.tree(), {})
 
+    def test_a_key_in_both_the_variant_and_shared_fails(self):
+        path = os.path.join(self.repo, FAMILY, "reviewer.md")
+        write(path, read(path).replace("maxTurns: 20\n", "maxTurns: 20\ndisallowedTools: Write\n"))
+        r = self.sync()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("disallowedTools set in both", r.stderr)
+        self.assertEqual(self.tree(), {})
+
     def test_a_variant_named_like_a_top_level_agent_fails(self):
         for top in ("reviewer.md", "test-runner.md"):  # sorts before and after the reviewers folder
             with self.subTest(top=top):
