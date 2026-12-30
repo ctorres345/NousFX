@@ -17,7 +17,8 @@ Writes under <home>/.claude (tool "claude", the default):
   hooks/context_warn.py      PostToolUse, UserPromptSubmit: asks for /handoff when the context gets big (NFX-188)
   hooks/wave_switch.py       PreToolUse, SessionStart clear: one ticket per session (NFX-187)
   hooks/git_refs.py          the default-branch rule --mark shares with tier.py (NFX-108)
-  agents/*.md                from harness/agents (roles) and harness/models.toml (role -> model)
+  agents/*.md                from harness/agents (roles; a folder with shared.md is one prompt for several agents)
+                             and harness/models.toml (role -> model)
 NousBoard (nousfx_board.py): from the clone at <home>/Projects/NousBoard or [nousboard] path in local.toml,
   the board skill link, <home>/.local/bin/board and the SessionStart/Stop unread hook; no clone: one note.
 Writes under <home>/.gemini/config/plugins/nousfx (tool "agy", only when named):
