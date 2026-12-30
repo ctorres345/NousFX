@@ -295,6 +295,7 @@ My agents name a role, not a model. Sync turns that into Claude's agent files.
 
 ```
 harness/agents/*.md     frontmatter says role: fast | balanced | strong | deep (no model line)
+harness/agents/<family>/shared.md + <agent>.md   one shared prompt, per-agent frontmatter (reviewers/)
 harness/models.toml     per tool, each role -> model + effort (claude: haiku / sonnet / opus / fable)
         |
         v
@@ -306,7 +307,8 @@ harness/models.toml     per tool, each role -> model + effort (claude: haiku / s
 - An unknown or missing role fails the run with the agent and role named. Nothing is written.
 - `--dry-run`, `--check`, `--restore` and the backup cover these files like the rest.
 - Sync never deletes an agent file I removed from the sources.
-- `harness/agents/*.md` is the only copy of each agent. The generated file differs from its source in two ways: the header after the frontmatter, and the `model:` (and `effort:`) lines that `harness/models.toml` fills in for the `role:` line. The golden test in `scripts/test_nousfx_agents.py` enforces both.
+- One prompt, several agents (NFX-352). A folder in `harness/agents` with a `shared.md` is a family: each other `*.md` in it is one agent, made of its own frontmatter (`name`, `description`, `role`, `effort`, `maxTurns`), then `shared.md`'s frontmatter and body. The agent's own body, if it has one, goes where `shared.md` has the line `<!-- variant text -->`; with no body, that line and the blank line after it go away. `harness/agents/reviewers/` builds `reviewer-light`, `reviewer` and `reviewer-high` this way, so a review rule changes in one place, and only `reviewer-high` adds the tier 3 paragraph. A missing marker, or an agent name used twice, fails the run.
+- `harness/agents/*.md` (and each family's variants) is the only copy of each agent. The generated file differs from its source in two ways: the header after the frontmatter, and the `model:` (and `effort:`) lines that `harness/models.toml` fills in for the `role:` line. The golden test in `scripts/test_nousfx_agents.py` enforces both.
 
 ### Who writes the code: the `implementer`
 
