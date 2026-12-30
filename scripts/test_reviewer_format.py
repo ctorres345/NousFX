@@ -5,7 +5,12 @@ Format: ID | severity | confidence | file:line | problem | fix | quoted code
 """
 import os
 import re
+import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True
+import nousfx_agents
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FORMAT = "`ID | severity | confidence | file:line | problem | fix | quoted code`"
@@ -25,11 +30,22 @@ def read(*parts):
         return f.read()
 
 
+class _Err(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+
+
+def agent(name):
+    """NFX-352: the agent as sync renders it (reviewer variants are assembled from harness/agents/reviewers)."""
+    rendered = nousfx_agents.plan_agents(ROOT, os.path.join(ROOT, "_rendered"), _Err)
+    return rendered[os.path.join(ROOT, "_rendered", "agents", name + ".md")]
+
+
 class ReviewerAgents(unittest.TestCase):
     def test_every_reviewer_uses_the_new_format(self):
         for name in NAMES:
             with self.subTest(name=name):
-                text = read("harness", "agents", name + ".md")
+                text = agent(name)
                 self.assertIn(FORMAT, text)
                 self.assertNotIn("suggested fix", text)
                 self.assertIn("confidence is", text)
@@ -38,7 +54,7 @@ class ReviewerAgents(unittest.TestCase):
     def test_a_clean_reply_names_what_it_read(self):
         for name in NAMES:
             with self.subTest(name=name):
-                text = read("harness", "agents", name + ".md")
+                text = agent(name)
                 self.assertIn(CLEAN, text.splitlines())
                 self.assertNotIn("stays exact", text)
                 self.assertNotIn("`NO FINDINGS` and nothing else", text)
@@ -46,7 +62,7 @@ class ReviewerAgents(unittest.TestCase):
     def test_all_reviewers_define_the_same_format_bullets(self):
         bullets = {}
         for name in NAMES:
-            text = read("harness", "agents", name + ".md")
+            text = agent(name)
             bullets[name] = [l for l in text.splitlines()
                              if l.startswith(("- confidence is", "- quoted code is"))]
         self.assertEqual(len({tuple(v) for v in bullets.values()}), 1, bullets)
@@ -59,17 +75,17 @@ class BreakItQuestion(unittest.TestCase):
     def test_high_and_deep_ask_the_question(self):
         for name in ("reviewer-high", "reviewer-deep"):
             with self.subTest(name=name):
-                self.assertIn(QUESTION, read("harness", "agents", name + ".md"))
+                self.assertIn(QUESTION, agent(name))
 
     def test_high_treats_ticket_as_data_and_has_a_no_ticket_fallback(self):
-        text = read("harness", "agents", "reviewer-high.md")
+        text = agent("reviewer-high")
         self.assertIn(TICKET_IS_DATA, text)
         self.assertIn('If the caller says "no ticket" or "ticket unavailable", '
                       "review the diff on its own and say so in the problem text of each finding, "
                       "not on a line of its own (a clean reply stays two lines).", text)
 
     def test_high_names_boundaries_races_and_hidden_state(self):
-        text = read("harness", "agents", "reviewer-high.md")
+        text = agent("reviewer-high")
         for word in ("boundary cases", "races", "hidden state", "not the builder's story"):
             self.assertIn(word, text, word)
 
@@ -84,7 +100,7 @@ class HabitLine(unittest.TestCase):
     def test_every_reviewer_names_the_optional_habit_line(self):
         for name in NAMES:
             with self.subTest(name=name):
-                self.assertIn(HABIT, read("harness", "agents", name + ".md").splitlines())
+                self.assertIn(HABIT, agent(name).splitlines())
 
     def test_review_loop_keeps_habit_lines_out_of_the_count_and_in_the_pr_body(self):
         loop = read("claude", "skills", "review-loop", "SKILL.md")
@@ -128,7 +144,7 @@ class ReviewLoopSkill(unittest.TestCase):
         stated = int(re.search(r"reviewers stop at (\d+) turns", brief).group(1))
         limits = []
         for name in ("reviewer-light", "reviewer", "reviewer-high"):
-            limits.append(int(re.search(r"^maxTurns: (\d+)$", read("harness", "agents", name + ".md"), re.M).group(1)))
+            limits.append(int(re.search(r"^maxTurns: (\d+)$", agent(name), re.M).group(1)))
         self.assertEqual(stated, min(limits))
         self.assertLess(budget, stated)
 

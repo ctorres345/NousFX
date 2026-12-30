@@ -764,6 +764,20 @@ class Project(Fixture):
         self.ok("--restore")
         self.assertEqual(read(self.files(".claude", "hooks", "review-gate.py")), "stale\n")
 
+    def test_project_and_machine_sync_render_the_reviewer_variants_alike(self):
+        """NFX-352: both paths assemble reviewers/shared.md with each variant through plan_agents."""
+        self.add_copy_sources()
+        names = ("reviewer-light", "reviewer", "reviewer-high")
+        for name in names:
+            write(self.files(".claude", "agents", name + ".md"), "old hand copy\n")
+        self.ok("--project", self.proj, "--tools", "claude")
+        self.ok("--tools", "claude")
+        for name in names:
+            project = read(self.files(".claude", "agents", name + ".md"))
+            self.assertEqual(project, read(os.path.join(self.home, ".claude", "agents", name + ".md")), name)
+            self.assertEqual("You get the ticket and the diff" in project, name == "reviewer-high", name)
+        self.assertFalse(os.path.exists(self.files(".claude", "agents", "shared.md")))
+
     def test_a_repo_without_copies_gets_none(self):
         self.add_copy_sources()
         self.ok("--project", self.proj, "--tools", "claude")

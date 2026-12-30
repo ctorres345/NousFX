@@ -195,9 +195,10 @@ To use the spec-to-ticket flow, also run `/setup-matt-pocock-skills` once. It re
 | `harness/agents/researcher.md` | Haiku docs and API lookups |
 | `harness/agents/test-runner.md` | Haiku build and test runner; returns only failures |
 | `harness/agents/implementer.md` | Sonnet builder for ready-for-agent tickets of size S or M, from a plan the main session writes |
-| `harness/agents/reviewer.md` | Read-only Opus code reviewer (tier 2) |
-| `harness/agents/reviewer-light.md` | Read-only Sonnet reviewer (tiers 0 and 1) |
-| `harness/agents/reviewer-high.md` | Read-only Opus reviewer at high effort (tier 3) |
+| `harness/agents/reviewers/shared.md` | The one prompt the three tier reviewers below share (NFX-352) |
+| `harness/agents/reviewers/reviewer.md` | Read-only Opus code reviewer (tier 2) |
+| `harness/agents/reviewers/reviewer-light.md` | Read-only Sonnet reviewer (tiers 0 and 1) |
+| `harness/agents/reviewers/reviewer-high.md` | Read-only Opus reviewer at high effort (tier 3); adds the tier 3 paragraph |
 | `harness/agents/reviewer-deep.md` | Fable second-opinion reviewer for large or risky changes, only after asking |
 | `harness/agents/architect.md` | Fable architecture and performance consultant, read-only, only after asking |
 | `claude/skills/review-loop/` | `/review-loop`: review-fix loop, rounds set by the risk tier (max 5), never commits |
