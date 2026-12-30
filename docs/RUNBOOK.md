@@ -13,6 +13,7 @@ The steps I repeat by hand for NousFX. Each one changes my own machine only, exc
 | About once a week | [Check token usage](#check-token-usage) |
 | Monday, when the weekly skills report says `UPDATES` or `ERRORS` | [Update pinned skills](#update-pinned-skills) |
 | Every ticket in a Jira version is Done | [Cut a release](#cut-a-release) |
+| A new Claude model comes out | [Prune rules at a model release](#prune-rules-at-a-model-release) |
 
 ## How it fits together
 
@@ -385,6 +386,21 @@ launchctl bootout gui/$(id -u)/com.nousfx.skills-check                          
 ```
 
 The job runs the script from the main checkout, so it works only after the PR that added the script is merged and that checkout is updated. An exit code of 1 means updates, 2 means errors; both still write the report. The skill repos are public, so `git` needs no GitHub login; a failure to reach them shows as `ERRORS` in `latest.md`.
+
+## Prune rules at a model release
+
+The shared rules sit near their byte budget, and some were written for weaker models. At each model release I get a short list of lines I could cut and say yes or no to each one. Nothing is cut without my yes, word for word (NFX-355).
+
+1. Run the script from this clone. It reads the rules, overlays, agents and the 5 largest `SKILL.md` files, writes a report to `~/Releases/NousFX/rules-prune/<date>.md` and changes no file:
+
+   ```bash
+   python3 -B scripts/rules_prune.py
+   ```
+
+   It lists only lines a hook or test already enforces (the `[[enforced]]` list in `harness/rules-protected.toml`) and overlay or skill lines that repeat a line of `harness/AGENTS.md` (which every session loads), with file, line, reason and bytes saved. Agent prompts run in their own context, so text they share is never listed. Exit 2 means a protected range is broken (an unclosed `<!-- protected -->` marker, or a sidecar anchor that no longer matches one line): fix the range first, never skip it.
+2. Protected lines are never listed: gate, secret, approval and review-gate rules. They sit between `<!-- protected -->` and `<!-- /protected -->`, or in a `[[protect]]` range of `harness/rules-protected.toml` where a byte cap has no room for markers. A new safety rule gets a range in the same PR.
+3. The session adds judgment candidates to the report's "Judgment candidates" table: "the model now does this by default" (cite the release notes or docs link) or "never triggered in recent transcripts" (cite the count and how it was searched). No citation, no candidate.
+4. The session asks me line by line and writes my answer under "Decisions". Only a line I said yes to is cut, in its own ticket and PR. A cut never happens in the session that wrote the report without that yes.
 
 ## Cut a release
 
