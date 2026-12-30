@@ -34,7 +34,7 @@ The steps I repeat by hand for NousFX. Each one changes my own machine only, exc
 
 ## Install on a new device
 
-1. Check Claude Code is 2.1.293 or later (Haiku 5.5 needs it):
+1. Check Claude Code is 2.1.354 or later (Opus 5.6 and Sonnet 5.6 need it):
 
    ```bash
    claude --version
@@ -73,7 +73,7 @@ The steps I repeat by hand for NousFX. Each one changes my own machine only, exc
 5. Add these two keys to `~/.claude/settings.json` by hand. Do not copy a whole settings file from another machine; mine holds machine-specific `autoMode` and graphify hooks.
 
    ```json
-   "model": "opusplan",
+   "model": "opus",
    "autoCompactWindow": 300000
    ```
 

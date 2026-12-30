@@ -15,3 +15,28 @@ effort = "medium"
 [claude.deep]
 model = "fable"
 effort = "medium"
+
+# What a model release changes, in one place (NFX-354; docs/sync.md "Release check").
+[claude_code]
+min_version = "2.1.354"  # Opus 5.6 and Sonnet 5.6 need it (Claude Code changelog, 2026-12-22)
+
+# $/MTok, public API list prices (checked 2026-12-30).
+[prices.fable]
+input = 8.0
+output = 40.0
+cache_read = 0.20
+
+[prices.opus]
+input = 4.0
+output = 20.0
+cache_read = 0.20
+
+[prices.sonnet]
+input = 2.0
+output = 10.0
+cache_read = 0.10
+
+[prices.haiku]
+input = 0.10
+output = 0.50
+cache_read = 0.01

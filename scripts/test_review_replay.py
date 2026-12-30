@@ -202,6 +202,11 @@ class CostTest(unittest.TestCase):
         self.assertAlmostEqual(rr.usage_cost("claude-opus-5-5", usage), 4.0 + 20.0)
         self.assertAlmostEqual(rr.usage_cost("claude-sonnet-5-5", usage), 2.0 + 10.0)
 
+    def test_fable_price_comes_from_the_models_record(self):
+        # NFX-354: prices live in harness/models.toml; Fable 5.2 is 8/40/0.20 per million.
+        usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000, "cache_read_input_tokens": 1_000_000}
+        self.assertAlmostEqual(rr.usage_cost("claude-fable-5-2", usage), 8.0 + 40.0 + 0.20)
+
 
 class RunCostTest(unittest.TestCase):
     def test_the_cli_cost_wins_and_the_estimate_is_the_fallback(self):

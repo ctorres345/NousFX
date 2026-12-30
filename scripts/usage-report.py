@@ -14,25 +14,24 @@ import glob
 import json
 import os
 import re
+import sys
 import time
 
 # Claude names a project folder after its path with every non-alphanumeric made "-"; drop the home part.
 HOME_PREFIX = re.sub(r"[^A-Za-z0-9]", "-", os.path.expanduser("~")) + "-"
 
-# $/MTok: input, output, cache read. Cache writes are estimated at 1.25x input.
-PRICES = {
-    "fable": (10.0, 50.0, 0.25),
-    "opus": (4.0, 20.0, 0.20),
-    "sonnet": (2.0, 10.0, 0.10),
-    "haiku": (0.10, 0.50, 0.01),
-}
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # -I leaves the script folder off sys.path; the price record reader lives there
+import nousfx_release  # noqa: E402
+
+# $/MTok (input, output, cache read) per family, from harness/models.toml (NFX-354). Cache writes are estimated
+# at 1.25x input.
+PRICES = nousfx_release.load_prices(os.path.dirname(HERE))
 
 
 def family(model):
-    for name in PRICES:
-        if name in (model or ""):
-            return name
-    return "other"
+    fam = nousfx_release.family(model)
+    return fam if fam in PRICES else "other"
 
 
 def cost(fam, u):

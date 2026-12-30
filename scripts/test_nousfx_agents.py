@@ -36,6 +36,23 @@ def sources(repo=ROOT):
     return nousfx_agents.sources(repo, Err)
 
 
+class MiniParser(unittest.TestCase):
+    """The fallback reader (no tomllib) must read the real models.toml the same way, prices included (NFX-354)."""
+
+    def test_fallback_reads_models_toml_like_tomllib(self):
+        import tomllib
+        with open(os.path.join(ROOT, "harness", "models.toml"), encoding="utf-8") as f:
+            text = f.read()
+        saved = sys.modules.get("tomllib")
+        sys.modules["tomllib"] = None  # import tomllib now raises ImportError
+        try:
+            mini = nousfx_agents._parse_toml(text)
+        finally:
+            sys.modules["tomllib"] = saved
+        self.assertEqual(mini, tomllib.loads(text))
+        self.assertEqual(mini["prices"]["fable"]["input"], 8.0)
+
+
 class AgentBase(tsync.Base):
     def setUp(self):
         super().setUp()

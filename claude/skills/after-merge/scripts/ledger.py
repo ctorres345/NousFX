@@ -23,9 +23,8 @@ Where each value comes from:
   no commit dates), and only lines stamped from a day before the first commit to the merge, so a second PR on the
   same branch does not count the first one's work. A reply split over several lines counts once, and so does a
   Gemini call. A subagent line that names another branch is skipped even in a session that touched this one, so
-  a subagent run in its own worktree (another branch) is not counted. Cost uses the same list prices as
-  scripts/usage-report.py (a copy, since each script ships alone; test_ledger.py checks they match; cache writes
-  at 1.25x input): on a subscription plan it is a relative weight, not a bill.
+  a subagent run in its own worktree (another branch) is not counted. Cost uses the list prices in
+  harness/models.toml, as scripts/usage-report.py does (cache writes at 1.25x input): on a subscription plan it is a relative weight, not a bill.
 - The report folder rules (root, project, dated folders, corrections) come from review-loop's session_report.py.
 A value that cannot be found stays empty, never guessed: a PR made in a cloud thread has no local transcript,
 so its cost columns are empty. Each gap prints one `ledger: warning:` line on stderr; the row is still written,
@@ -64,12 +63,26 @@ GEMINI_RE = re.compile(r"gemini-review/scripts/(argon_review|review)\.py")
 COLUMNS = ("date_merged", "key", "pr", "size", "tier", "review_rounds", "high_fixed", "med_fixed",
            "gemini_calls", "fable_calls", "cost_usd", "tokens", "minutes_to_merge")
 
-PRICES = {
-    "fable": (10.0, 50.0, 0.25),
-    "opus": (4.0, 20.0, 0.20),
-    "sonnet": (2.0, 10.0, 0.10),
-    "haiku": (0.10, 0.50, 0.01),
-}
+
+
+def load_prices():
+    """$/MTok per family from the [prices.*] record in harness/models.toml (NFX-354). The skill folder is a link
+    into the NousFX clone, so the real path of this file leads to it. {} (and a warning) when it cannot be read:
+    costs then stay empty, never guessed."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "..", "harness", "models.toml")
+    try:
+        import tomllib
+        with open(path, "rb") as f:
+            rows = tomllib.load(f).get("prices") or {}
+        return {fam: (float(r["input"]), float(r["output"]), float(r["cache_read"])) for fam, r in rows.items()}
+    except (ImportError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print("ledger: warning: cannot read the prices in %s (%s): cost stays empty." % (os.path.normpath(path), e),
+              file=sys.stderr)
+        return {}
+
+
+PRICES = load_prices()
+FAMILIES_COUNTED_WITHOUT_PRICES = ("fable", "opus", "sonnet", "haiku")
 
 
 def warn(message):
@@ -165,7 +178,7 @@ def review_facts(project_dir, key):
 
 
 def family(model):
-    for name in PRICES:
+    for name in FAMILIES_COUNTED_WITHOUT_PRICES:
         if name in (model or ""):
             return name
     return "other"
@@ -295,7 +308,7 @@ def transcript_facts(branch, since, until=None):
     if not totals.usage:
         warn("transcript lines for %s carry no usage (format changed?): cost columns stay empty." % branch)
         return dict(empty, **calls)
-    return dict(calls, cost_usd="%.2f" % totals.cost, tokens=str(totals.tokens))
+    return dict(calls, cost_usd="%.2f" % totals.cost if PRICES else "", tokens=str(totals.tokens))
 
 
 class Lock:
