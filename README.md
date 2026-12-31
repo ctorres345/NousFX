@@ -290,7 +290,7 @@ Read-only. Costs are relative weights at list price, not a bill. It shows:
 - files re-read often
 
 ## Requirements
-- Claude Code 2.1.293 or later (Haiku 5.5). Run `claude update` if older.
+- Claude Code 2.1.354 or later (Opus 5.6 and Sonnet 5.6). Run `claude update` if older. `nousfx_sync.py --check` warns when it is older (the minimum is in `harness/models.toml`).
 - Anthropic API. On Bedrock or Vertex, the `haiku` alias resolves to Haiku 4.5, so put the full model ID in the agent files.
 - Optional:
   - `agy` (the Antigravity CLI, signed in with Google AI Pro), for Argon
@@ -299,7 +299,7 @@ Read-only. Costs are relative weights at list price, not a bill. It shows:
   - Fable access
 
 ## Not shared on purpose
-`settings.json` (project-specific `autoMode` details and graphify hooks), memory, history and sessions. To use the same main model, add `"model": "opusplan"` to `~/.claude/settings.json` by hand. To cap context growth, also add `"autoCompactWindow": 300000`. The default window compacts at about 967K tokens.
+`settings.json` (project-specific `autoMode` details and graphify hooks), memory, history and sessions. To use the same main model, add `"model": "opus"` to `~/.claude/settings.json` by hand, and `main_model = "opus"` under `[claude]` in `~/.config/nousfx/local.toml` so `--check` warns if they drift apart. To cap context growth, also add `"autoCompactWindow": 300000`. The default window compacts at about 967K tokens.
 
 ## Roadmap
 Tracked in Jira project **NFX**.

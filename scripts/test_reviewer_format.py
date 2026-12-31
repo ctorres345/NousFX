@@ -196,7 +196,7 @@ class ReviewLoopSkill(unittest.TestCase):
         self.assertIn("a corrected quote that is in the file or the diff counts", self.text)
 
     def test_explains_why_the_main_model_stays(self):
-        self.assertIn("opusplan", self.text)
+        self.assertIn("The main model stays `opus`.", self.text)
         self.assertIn("models.toml", self.text)
 
 

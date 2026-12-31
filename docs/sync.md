@@ -100,6 +100,17 @@ Local files hold only what is personal. A shared rule goes in the harness, once.
 
 Claude Code's `/doctor` may suggest edits to `~/.claude/CLAUDE.md`. Apply them to the sources (`harness/`, or `local.md` and `local.claude.md` in the state home), then re-run sync. A direct edit to `CLAUDE.md` is overwritten by the next sync, and `--check` flags it as drift until then.
 
+## Release check
+
+When a model comes out, `--check` says what it left outdated (NFX-354, `scripts/nousfx_release.py`). It prints warnings on stderr only: no `drift:` line, the exit code stays, and `--check --summary` (the session-start hook) neither runs it nor changes its counts.
+
+- **Claude Code too old.** `[claude_code] min_version` in `harness/models.toml` is the oldest Claude Code that runs the models the roles name. `claude --version` below it warns; a missing `claude` or an odd answer says "could not read". The read has a 10 second timeout (a cold start through the Windows npm shim can take more than 2) and is cached in `<state home>/claude-version.json` by the binary's real path, size and mtime. A normal sync run writes the cache; `--check` reads it, and on a miss (after a Claude Code update) runs `claude --version` without saving the answer.
+- **Main model.** The model I use is personal, so it goes in `local.toml`, not the repo: `[claude]` `main_model = "opus"`. `--check` warns when `settings.json`'s `"model"` is another family (`opus`, `sonnet`, `haiku`, `fable`, `opusplan`; `claude-opus-5-6` counts as `opus`). Unset: no check.
+- **Docs.** Only the requirement lines: the README's "Claude Code X or later" line and main-model line, RUNBOOK step 1 and its `"model"` line, and the review-loop skill's "The main model stays" line (`REQUIREMENT_LINES`). Dated results such as "passed 2026-12-22 (Claude Code 2.1.355)" are never read. A file that lost its line warns too.
+- **Prices.** `[prices.<family>]` in `models.toml` (`input`, `output`, `cache_read`, $/MTok) is the one price list; `usage-report.py` and `review_replay.py` read it, and so does the after-merge `ledger.py`, through the real path of its skill link (when it cannot, its cost column stays empty). Nothing is looked up online.
+
+After a release: update `min_version` and the prices in `models.toml`, run `--check`, fix what it names.
+
 ## Rules I keep
 
 - The home dir comes from the user record, never the `HOME` variable.

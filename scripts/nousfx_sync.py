@@ -41,6 +41,11 @@ Rules budget: every run except --check --summary warns on stderr when a tool's r
 is over 6450 bytes (NOUSFX_RULES_BUDGET, or a `rules-budget: <n>` line in local.md, overrides it), and lists
 each sentence of 6+ words that a local layer repeats from a harness source. Warn only: the exit code stays.
 
+Release check (nousfx_release.py, NFX-354): --check without --summary also warns on stderr when Claude Code
+is older than [claude_code] min_version in harness/models.toml (or its version cannot be read), when
+settings.json's model differs from [claude] main_model in local.toml, and when a doc requirement line is stale.
+Warn only: no drift line, the exit code stays.
+
 Every write is preceded by a backup in <state-home>/backups/<stamp>/. A second run changes nothing.
 Exit codes: 0 ok, 1 drift (--check) or a failed guard, 2 bad usage or missing input.
 """
@@ -66,6 +71,7 @@ import nousfx_mcp
 import nousfx_outside
 import nousfx_prefix
 import nousfx_project
+import nousfx_release
 import nousfx_skills
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -170,6 +176,15 @@ def warn_local(state, tools):
         names = ", ".join(t.replace("\\b", "").replace("\\", "") for t in found)
         print(f"warning: {os.path.join(state, 'local.md')} goes to agy too but mentions Claude-only "
               f"terms ({names}). Move those lines to local.claude.md.", file=sys.stderr)
+
+
+def release_warnings(repo, home, state):
+    """NFX-354: what a model release left outdated (CLI version, main model, doc requirement lines). Printed on
+    stderr only: never a drift line, never a change to the exit code."""
+    try:
+        return nousfx_release.warnings(repo, home, state, nousfx_prefix.load(state, SyncError))
+    except ValueError as e:
+        return [f"warning: release check skipped: {e}"]
 
 
 def build_rules(repo, state, home=None, prefix=None):
@@ -766,6 +781,9 @@ def main(argv=None):
         behind = [w] if project and (args.check or args.dry_run) and (w := project_behind_origin_warning(project)) else []
         for line in rule_lines + nousfx_mcp.v1_warnings(servers) + behind:
             print(line, file=sys.stderr)
+        if args.check and not project and "claude" in tools:
+            for line in release_warnings(repo, home, state):
+                print(line, file=sys.stderr)
         for note in pp.notes:
             print(note)
         if args.check:
@@ -807,6 +825,7 @@ def main(argv=None):
             if "claude" in tools and not project:
                 self_test(os.path.join(home, ".claude", "hooks", "review-gate.py"))
                 print("hook self-test passed")
+                nousfx_release.write_version_cache_for_check(repo, state)
             if "agy" in tools and not project:
                 nousfx_agy.detect_agy_version(state=state, write_cache=True)
                 nousfx_agy.self_test(nousfx_agy.plugin_dir(home), SyncError)

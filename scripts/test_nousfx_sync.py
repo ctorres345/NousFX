@@ -1049,5 +1049,170 @@ class NousBoard(Base):
         self.assertEqual(len(untouched["hooks"]["Stop"]), 2, "board=None leaves the entries alone")
 
 
+def path_without_claude():
+    return os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                           if d and not os.path.exists(os.path.join(d, "claude")))
+
+
+class ReleaseCheck(Base):
+    """NFX-354: --check warns about an old Claude Code, a different main model and stale doc requirement lines,
+    on stderr only. The `claude` on PATH is a stub that prints a fixed version."""
+
+    def setUp(self):
+        super().setUp()
+        write(os.path.join(self.repo, "harness", "models.toml"),
+              '[claude.strong]\nmodel = "opus"\neffort = "medium"\n\n[claude_code]\nmin_version = "2.1.354"\n')
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        self.path = path_without_claude()
+
+    def stub(self, output, delay=0):
+        exe = os.path.join(self.bin, "claude")
+        write(exe, f"#!/bin/sh\nsleep {delay}\necho '{output}'\n")
+        os.chmod(exe, 0o755)
+
+    def check(self, *extra):
+        return self.sync("--check", *extra, env={"PATH": os.pathsep.join([self.bin, self.path])})
+
+    def local_toml(self, text):
+        write(os.path.join(self.state, "local.toml"), text)
+
+    def settings_model(self, model):
+        write(self.settings, json.dumps({"model": model}))
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_cli_version_warns_below_minimum_only_and_never_changes_the_exit_code(self):
+        codes = {}
+        for out in ("2.1.300 (Claude Code)", "2.1.354 (Claude Code)", "2.2.0 (Claude Code)"):
+            self.stub(out)
+            r = self.check()
+            codes[out] = r.returncode
+            if out.startswith("2.1.300"):
+                self.assertIn("Claude Code is 2.1.300, older than the 2.1.354", r.stderr)
+            else:
+                self.assertNotIn("Claude Code", r.stderr, out)
+            self.assertNotIn("Claude Code", r.stdout)
+        os.remove(os.path.join(self.bin, "claude"))
+        r = self.check()
+        codes["missing"] = r.returncode
+        self.assertIn("could not read the Claude Code version", r.stderr)
+        self.assertEqual(len(set(codes.values())), 1, codes)
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_odd_version_string_says_could_not_read(self):
+        self.stub("Claude Code (dev build)")
+        self.assertIn("could not read the Claude Code version", self.check().stderr)
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_summary_output_unchanged_and_quiet(self):
+        self.stub("2.1.300 (Claude Code)")
+        self.local_toml('[claude]\nmain_model = "opus"\n')
+        self.settings_model("sonnet")
+        r = self.check("--summary")
+        self.assertNotIn("warning:", r.stderr)
+        os.remove(os.path.join(self.state, "local.toml"))
+        write(os.path.join(self.repo, "harness", "models.toml"), '[claude.strong]\nmodel = "opus"\neffort = "medium"\n')
+        self.assertEqual(self.check("--summary").stdout, r.stdout)
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_main_model_unset_skips(self):
+        self.stub("2.1.354 (Claude Code)")
+        self.settings_model("claude-sonnet-5-6")
+        self.assertNotIn("main model", self.check().stderr)
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_main_model_family_mismatch_warns_and_keeps_the_exit_code(self):
+        self.stub("2.1.354 (Claude Code)")
+        self.settings_model("claude-sonnet-5-6")
+        base = self.check()
+        self.local_toml('[claude]\nmain_model = "opus"\n')
+        r = self.check()
+        self.assertIn("uses main model 'claude-sonnet-5-6', but local.toml expects 'opus'", r.stderr)
+        self.assertEqual(r.returncode, base.returncode)
+        for same in ("opus", "claude-opus-5-6", "opus[1m]"):
+            self.settings_model(same)
+            self.assertNotIn("main model", self.check().stderr, same)
+        self.settings_model("opusplan")
+        self.assertIn("uses main model 'opusplan'", self.check().stderr)
+
+    def test_docs_check_flags_stale_requirement_lines_not_dated_records(self):
+        import nousfx_release
+        write(os.path.join(self.repo, "README.md"),
+              "## Requirements\n- Claude Code 2.1.293 or later (Haiku 5.5).\n\n"
+              'To use the same main model, add `"model": "opus"` to `~/.claude/settings.json` by hand.\n')
+        write(os.path.join(self.repo, "docs", "RUNBOOK.md"),
+              "1. Check Claude Code is 2.1.354 or later:\n\n   ```json\n   \"model\": \"opusplan\",\n   ```\n\n"
+              "| x | y | Result: passed 2026-12-22 (Mac, Claude Code 2.1.293, headless) |\n"
+              "Old note: Claude Code 2.1.293 or later was the minimum.\n")
+        out = nousfx_release.docs_warnings(self.repo, (2, 1, 354), "opus")
+        self.assertEqual(out, ["warning: README.md:2 says 2.1.293; it should say 2.1.354.",
+                               "warning: docs/RUNBOOK.md:4 says opusplan; it should say opus."])
+        self.assertEqual(nousfx_release.docs_warnings(self.repo, (2, 1, 293), None), [
+            "warning: docs/RUNBOOK.md:1 says 2.1.354; it should say 2.1.293."], "model lines skipped when unset")
+        write(os.path.join(self.repo, "README.md"), "## Requirements\n- Claude Code, a recent one.\n")
+        self.assertIn("warning: README.md lost its Claude Code version requirement line (nousfx_release.py).",
+                      nousfx_release.docs_warnings(self.repo, (2, 1, 354), None))
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_docs_warning_reaches_check_stderr(self):
+        self.stub("2.1.354 (Claude Code)")
+        write(os.path.join(self.repo, "README.md"), "- Claude Code 2.1.293 or later.\n")
+        r = self.check()
+        self.assertIn("warning: README.md:1 says 2.1.293; it should say 2.1.354.", r.stderr)
+
+    def test_unreadable_record_is_a_warning_not_a_crash(self):
+        path = os.path.join(self.repo, "harness", "models.toml")
+        os.remove(path)
+        os.makedirs(path)  # reading a folder raises an OSError that is not FileNotFoundError
+        r = self.check()
+        self.assertIn("warning: release check skipped: cannot read", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_this_repo_docs_match_the_record(self):
+        import nousfx_release
+        minimum, prices = nousfx_release.load_record(ROOT)
+        self.assertEqual(nousfx_release.docs_warnings(ROOT, minimum, "opus"), [])
+        self.assertEqual(prices["fable"], (8.0, 40.0, 0.20))
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_version_is_cached_by_a_real_run_and_read_by_check(self):
+        import nousfx_release
+        self.stub("2.1.300 (Claude Code)")
+        env = {"PATH": os.pathsep.join([self.bin, self.path])}
+        old = os.environ["PATH"]
+        os.environ["PATH"] = env["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        self.assertEqual(nousfx_release.claude_version(self.state, write_cache=True), (2, 1, 300))
+        cache = os.path.join(self.state, nousfx_release.VERSION_CACHE)
+        self.assertTrue(os.path.isfile(cache))
+        data = json.loads(read(cache))
+        data["version"] = [9, 9, 9]
+        write(cache, json.dumps(data))
+        self.assertEqual(nousfx_release.claude_version(self.state), (9, 9, 9),
+                         "same binary key: the cache answers and the stub is not run")
+        self.assertNotIn("older than", self.check().stderr)
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_a_normal_sync_run_writes_the_version_cache(self):
+        import nousfx_release
+        self.stub("2.1.300 (Claude Code)")
+        self.sync(env={"PATH": os.pathsep.join([self.bin, self.path])})
+        cache = os.path.join(self.state, nousfx_release.VERSION_CACHE)
+        self.assertEqual(json.loads(read(cache))["version"], [2, 1, 300])
+
+    @unittest.skipIf(os.name == "nt", "the stub is a shell script")
+    def test_a_slow_cli_times_out_as_could_not_read(self):
+        import time
+        import nousfx_release
+        self.stub("2.1.354 (Claude Code)", delay=3)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = os.pathsep.join([self.bin, self.path])
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        started = time.monotonic()
+        self.assertIsNone(nousfx_release.claude_version(self.state, timeout=1))
+        self.assertLess(time.monotonic() - started, 2.5, "the timeout must stop the read")
+        self.assertIn("could not read", nousfx_release.version_warning((2, 1, 354), None))
+
+
 if __name__ == "__main__":
     unittest.main()

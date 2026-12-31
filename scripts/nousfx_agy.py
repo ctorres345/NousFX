@@ -143,10 +143,17 @@ def detect_agy_version(state=None, write_cache=False):
     override = os.environ.get("NOUSFX_AGY_VERSION", "").strip()
     if override:
         return parse_agy_version(override)
-    exe = shutil.which("agy")
+    return detect_cli_version("agy", AGY_VERSION_CACHE, state, write_cache)
+
+
+def detect_cli_version(name, cache_file, state=None, write_cache=False, timeout=2):
+    """`<name> --version` as an (x, y, z) tuple, or None when the CLI is missing or answers oddly. Cached in
+    <state>/<cache_file>, keyed by the binary's real path, mtime and size; only write_cache=True writes it.
+    Shared by agy and Claude Code (nousfx_release.py, NFX-354)."""
+    exe = shutil.which(name)
     if not exe:
         return None
-    cache_path = os.path.join(state, AGY_VERSION_CACHE) if state else None
+    cache_path = os.path.join(state, cache_file) if state else None
     key = None
     try:
         real = os.path.realpath(exe)
@@ -165,8 +172,9 @@ def detect_agy_version(state=None, write_cache=False):
         except (OSError, ValueError, TypeError):
             pass
     try:
-        r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=2, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
+        r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     ver = parse_agy_version(r.stdout + "\n" + r.stderr) if r.returncode == 0 else None
     if write_cache and cache_path and key and ver is not None and not os.path.islink(cache_path):

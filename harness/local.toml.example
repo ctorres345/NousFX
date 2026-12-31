@@ -11,3 +11,7 @@ prefix = "your-name"
 # Use an IP address: a host name can stall on DNS before the 2 s preflight starts.
 # url = "http://192.168.86.27:11434"
 # model = "gemma4:12b"
+
+[claude]
+# The main model I expect in ~/.claude/settings.json; `--check` warns on a mismatch (docs/sync.md "Release check").
+# main_model = "opus"

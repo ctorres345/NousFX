@@ -56,6 +56,8 @@ def bash(cmd):
     return {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}
 
 
+FABLE_INPUT_PER_MTOK = 8.0
+
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -132,7 +134,7 @@ class Add(Base):
         self.assertEqual(tuple(row), mod.COLUMNS)
         for col in mod.COLUMNS:
             self.assertNotEqual(row[col], "", col)
-        opus, fable = (1000 * 4.0 + 500 * 20.0) / 1e6, 100000 * 10.0 / 1e6
+        opus, fable = (1000 * 4.0 + 500 * 20.0) / 1e6, 100000 * FABLE_INPUT_PER_MTOK / 1e6
         self.assertEqual(row, {"date_merged": TODAY.isoformat(), "key": "NFX-359", "pr": "401", "size": "M",
                                "tier": "2", "review_rounds": "2", "high_fixed": "1", "med_fixed": "2",
                                "gemini_calls": "1", "fable_calls": "1", "cost_usd": "%.2f" % (opus + fable), "tokens": "101500",
@@ -200,6 +202,11 @@ class Add(Base):
                            cwd=ROOT, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
         self.assertFalse(os.path.exists(os.path.join(ROOT, "tmp-ledger")))
+
+    def test_fable_calls_count_without_a_price_record(self):
+        ledger = load(SCRIPT, "ledger")
+        ledger.PRICES = {}
+        self.assertEqual(ledger.family("claude-fable-5-2"), "fable")
 
     def test_prices_and_cost_match_usage_report(self):
         usage = load(os.path.join(ROOT, "scripts", "usage-report.py"), "usage_report")

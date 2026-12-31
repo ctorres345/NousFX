@@ -102,7 +102,7 @@ Last step of every run, before Open the PR: read `references/record.md` and do a
 Before any PR create (`gh pr create` or a create-PR tool): stage every change, untracked files included (`git add -A`), and commit it (the loop never commits; a commit keeps the tree, so the mark stays valid). Run `python3 <gate> attest` (`<gate>` and `python` as for `--mark`) and put all its lines (`Review-Gate:`, `Review-Tier:`, `Review-Carried:`, `Via-Check:`) in the PR body, each on its own line; a create-PR tool takes them in its body field. For `gh`, write the body file outside the repo (the scratchpad) in its own tool call, then run `gh pr create --body-file <literal path>` in the next one: the gate reads the file before the command runs, so a command that also writes or reads it sees the file missing or stale and is blocked, and a path built at run time (`$F`) is blocked too. If `attest` exits 2, follow the reason it prints on stderr (commit the reviewed changes, run `/via check`, or run the review loop again), then attest again. Add the findings table. A later commit that changes files needs a new review and mark, then a new attest.
 
 ## Why the main model stays
-The main model stays `opusplan`. A skill `model:` line would bypass `harness/models.toml` and break the local profile (NFX-45).
+The main model stays `opus`. A skill `model:` line would bypass `harness/models.toml` and break the local profile (NFX-45).
 
 ## Rules
 - Never commit, push, or stash during the loop (Open the PR commits). Leave all changes in the working tree.

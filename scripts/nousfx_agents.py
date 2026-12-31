@@ -24,7 +24,7 @@ TOOL = "claude"
 
 
 def _parse_toml(text):
-    """tomllib on Python 3.11+, else a tiny reader for [a.b] tables of key = "string"."""
+    """tomllib on Python 3.11+, else a tiny reader for [a.b] tables of key = "string" or key = number."""
     try:
         import tomllib
         return tomllib.loads(text)
@@ -41,10 +41,11 @@ def _parse_toml(text):
             for part in m.group(1).split("."):
                 table = table.setdefault(part, {})
             continue
-        m = re.fullmatch(r'([\w-]+)\s*=\s*"([^"]*)"\s*(?:#.*)?', line)
+        m = re.fullmatch(r'([\w-]+)\s*=\s*(?:"([^"]*)"|(-?\d+(?:\.\d+)?))\s*(?:#.*)?', line)
         if not m or table is None:
             raise ValueError(f"line {n}: unsupported syntax")
-        table[m.group(1)] = m.group(2)
+        num = m.group(3)
+        table[m.group(1)] = m.group(2) if num is None else (float(num) if "." in num else int(num))
     return data
 
 
