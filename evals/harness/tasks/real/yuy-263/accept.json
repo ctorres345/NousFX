@@ -1,6 +1,11 @@
 {
   "commands": [
-    "npx vitest run aplica/src/aplica.test.ts src/data/prerender.test.ts src/navigation.test.ts"
+    "npx vitest run aplica/src/aplica.test.ts src/data/prerender.test.ts src/navigation.test.ts",
+    "npm run lint",
+    "npx vitest run --exclude '**/panelPerf.test.tsx'",
+    "npx tsc -b",
+    "npx vite build",
+    "npx vite build --config vite.aplica.config.ts"
   ],
   "link": [
     "node_modules"

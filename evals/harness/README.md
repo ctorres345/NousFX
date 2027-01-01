@@ -51,7 +51,7 @@ They come from Yuyay (web: Vite, React, vitest), not from NousFX. A NousFX ticke
 | `tasks/yuy-N.json` | `repo: "yuyay"`, `base` (the PR's merge-base), `merge` (the merge commit), `ticket`, `prompt_file`, `setup`, `check`, `accept`, `gate: any` |
 | `tasks/real/yuy-N/prompt.md` | the ticket's text from Jira, plus "Interface notes" written from the hidden tests, and the same closing ask as `flutter-greeting` |
 | `tasks/real/yuy-N/files/` | the test files exactly as the merge commit has them |
-| `tasks/real/yuy-N/accept.json` | the commands that must pass, and `link`: what to link in from the copy (`node_modules`) |
+| `tasks/real/yuy-N/accept.json` | the commands that must pass, and `link`: what to link in from the copy (`node_modules`). First the PR's own tests, then what the ticket asks every PR to pass: lint, the whole test suite, the type check and both builds. The size budgets of `npm run build` are left out (they moved with later commits), and so is `panelPerf.test.tsx` (it times renders, rule 6). Added on 2027-01-01, after 25 of 25 runs passed with the PR's tests alone |
 | `tasks/real_ticket_accept.py` | unpacks the agent's last commit, lays `files/` over it (so the agent's own edits to those tests do not count), links `node_modules`, runs the commands |
 
 **The app's clone.** The runner reads `base` and `merge` from a local clone with full history: the folder named in `~/.config/nousfx/evals/repos.json` (`{"yuyay": "~/Projects/Yuyay"}`), else a folder beside this repo with the same name in any case (`~/Projects/Yuyay`). The agent never sees it.
@@ -81,7 +81,7 @@ python3 -B scripts/harness_eval.py run --label calib --harness main --weekly-per
 
 Calibration week: the week of 2027-01-04 (Cesar left the pick to the thread on 2026-12-29; NFX-356 and NFX-357 have no week yet and come after this set).
 
-Dropped after calibration: YUY-292 (5 of 5 on 2027-01-01, harness 6684f7163).
+Calibration with the PR's tests alone (2027-01-01, harness 6684f7163): YUY-252, 253, 254, 263 and 292 each passed 5 of 5. Scoring was then made stricter (see `accept.json` above), so those runs do not count; calibration starts again with it.
 
 The calibration run picks the tasks, so it is not reused as a baseline: a comparison runs `main` again next to the change.
 
