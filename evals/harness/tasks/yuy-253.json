@@ -8,5 +8,5 @@
   "setup": "npm ci --no-audit --no-fund",
   "check": "npm run lint && npm test",
   "accept": "python3 -B {task_dir}/real_ticket_accept.py {repo} {task_dir}/real/yuy-253",
-  "gate": "allow"
+  "gate": "any"
 }

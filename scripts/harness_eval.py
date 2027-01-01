@@ -110,8 +110,8 @@ def load_tasks(folder, only=()):
         shas_ok = all(isinstance(t.get(k), str) and re.fullmatch(r"[0-9a-f]{40}", t[k]) for k in ("base", "merge"))
         if "repo" in t and (not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", str(t["repo"])) or "sample" in t or not shas_ok):
             raise EvalError("%s: a repo task takes a repo name, a full base and merge sha, and no sample" % path)
-        if t["gate"] not in ("allow", "block"):
-            raise EvalError("%s: gate must be allow or block" % path)
+        if t["gate"] not in ("allow", "block", "any"):
+            raise EvalError("%s: gate must be allow, block or any" % path)
         t["dir"] = folder
         t["sha"] = task_sha(t)
         tasks.append(t)
@@ -691,7 +691,7 @@ def run_task(task, n, args, home, sha, prefix, logs):
         json.dump({"claude": data, "note": note, "accept": why, "gate": gate_why, "diff": diff}, f, indent=2)
     return {"label": args.label, "harness": sha[:9], "task": task["id"], "task_sha": task["sha"], "run": n,
             "model": args.model, "passed": int(ok and not note), "gate": gate, "gate_expected": task["gate"],
-            "gate_ok": int(gate == task["gate"]), "review_rounds": rounds, "tokens": tokens or "",
+            "gate_ok": int(gate == task["gate"] or task["gate"] == "any"), "review_rounds": rounds, "tokens": tokens or "",
             "output_tokens": sum(u.get("outputTokens", 0) for u in usage) or "",
             "cost_usd": "" if data.get("total_cost_usd") is None else "%.4f" % data["total_cost_usd"],
             "seconds": seconds, "claude_version": args.claude_version, "session_id": session,

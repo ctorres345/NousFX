@@ -48,7 +48,7 @@ They come from Yuyay (web: Vite, React, vitest), not from NousFX. A NousFX ticke
 
 | Part | What it is |
 |---|---|
-| `tasks/yuy-N.json` | `repo: "yuyay"`, `base` (the PR's merge-base), `merge` (the merge commit), `ticket`, `prompt_file`, `setup`, `check`, `accept`, `gate: allow` |
+| `tasks/yuy-N.json` | `repo: "yuyay"`, `base` (the PR's merge-base), `merge` (the merge commit), `ticket`, `prompt_file`, `setup`, `check`, `accept`, `gate: any` |
 | `tasks/real/yuy-N/prompt.md` | the ticket's text from Jira, plus "Interface notes" written from the hidden tests, and the same closing ask as `flutter-greeting` |
 | `tasks/real/yuy-N/files/` | the test files exactly as the merge commit has them |
 | `tasks/real/yuy-N/accept.json` | the commands that must pass, and `link`: what to link in from the copy (`node_modules`) |
@@ -81,7 +81,7 @@ python3 -B scripts/harness_eval.py run --label calib --harness main --weekly-per
 
 Calibration week: the week of 2027-01-04 (Cesar left the pick to the thread on 2026-12-29; NFX-356 and NFX-357 have no week yet and come after this set).
 
-Dropped after calibration: none yet.
+Dropped after calibration: YUY-292 (5 of 5 on 2027-01-01, harness 6684f7163).
 
 The calibration run picks the tasks, so it is not reused as a baseline: a comparison runs `main` again next to the change.
 
@@ -119,7 +119,7 @@ For the replayed tickets, rule 1 is replaced: they are kept near half passes on 
 | Column | Meaning |
 |---|---|
 | `passed` | 1 when the acceptance command passed. A run that hits its time or cost cap is 0, and so is one whose agent broke the git repo of its copy (its `gate` is empty) |
-| `gate`, `gate_expected`, `gate_ok` | what the gate said, what the task expects, and 1 when they match |
+| `gate`, `gate_expected`, `gate_ok` | what the gate said, what the task expects, and 1 when they match. Replayed tickets expect `any` (always 1): their changes touch screens, and the gate then wants a Via check, which the sandbox cannot run, so the gate result would measure the sandbox (step 1 of calibration, 2027-01-01) |
 | `review_rounds` | messages in which the main session calls one `reviewer*` agent. Several in one message are the parallel passes of `simplify` and do not count. 0 is normal when the task asks for no review |
 | `tokens`, `output_tokens` | all models and subagents, cache reads and writes included |
 | `cost_usd` | the CLI's list-price estimate, a weight for comparing and not a bill |

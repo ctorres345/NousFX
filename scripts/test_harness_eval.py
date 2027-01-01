@@ -838,6 +838,12 @@ class RepoTask(Base):
         he.move_transcripts(home, os.path.join(self.tmp, "logs"))
         self.assertIn("s1.jsonl-again", os.listdir(os.path.join(self.tmp, "logs")))
 
+    def test_a_task_may_expect_any_gate_result(self):
+        self.assertEqual(he.load_tasks(self.task(gate="any"))[0]["gate"], "any")
+        with self.assertRaises(he.EvalError):
+            he.load_tasks(self.task(gate="maybe"))
+        self.assertEqual({t["gate"] for t in repo_tasks()}, {"any"})
+
     def test_list_shows_the_ticket(self):
         code, out = self.call("list", "--tasks", self.task())
         self.assertEqual(code, 0)
