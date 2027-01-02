@@ -192,6 +192,18 @@ class TestSafety(Base):
         self.assertRegex(self.verdict(wt, "--apply"), r"^keep .*active in the last day")
         self.assertTrue(os.path.isdir(wt))
 
+    def test_links_are_not_followed(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "release.jks"), "w") as f:
+            f.write("x")
+        wt = self.worktree("NFX-1")
+        self.merge_to_main("NFX-1")
+        os.symlink(outside, os.path.join(wt, "build", "shared"))
+        self.age(wt)
+        self.assertRegex(self.verdict(wt, "--apply"), r"^removed ")
+        self.assertTrue(os.path.isfile(os.path.join(outside, "release.jks")))
+
     def test_main_checkout_is_never_listed(self):
         self.worktree("NFX-1")
         rc, out, err = self.sweep("--apply")
@@ -318,6 +330,14 @@ class TestMerged(Base):
         self.assertEqual(rc, 0, err)
         self.assertRegex(self.line_for(out, wt), r"^removed .*merged PR")
         self.assertFalse(os.path.exists(wt))
+
+    def test_squash_merge_with_fresh_build_output_is_kept(self):
+        wt, head = self.squash_merged()
+        with open(os.path.join(wt, "build", "eval.log"), "w") as f:
+            f.write("running")
+        rc, out, err = self.run_tool("sweep", "--root", self.projects, "--apply", env=self.fake_gh([head]))
+        self.assertRegex(self.line_for(out, wt), r"^keep .*active in the last day")
+        self.assertTrue(os.path.isdir(wt))
 
     def test_squash_merge_with_a_later_commit_is_kept(self):
         wt, head = self.squash_merged()

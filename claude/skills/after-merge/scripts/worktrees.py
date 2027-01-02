@@ -23,8 +23,8 @@ A worktree is removed only when all of these hold:
   keystore.properties, *.p12, *.pem, *.key, any case), also inside ignored folders such as build/;
 - its commits are safe: HEAD is reachable from origin's default branch, or `gh` shows a merged PR whose head is
   this branch at this very commit (a squash merge), or every commit of HEAD is on some remote branch;
-- it is merged at this exact commit (a PR head), or merged by reachability and nothing in it changed for a day, or
-  it is unmerged and nothing changed for --idle-days days.
+- it is at the merged head --merged-head names, or merged (reachable, or a merged PR at this commit) and nothing in
+  it changed for a day, or unmerged and nothing changed for --idle-days days.
   "Changed" is the newest mtime of any file or folder in it (build output included) and of its HEAD, index and
   reflog. The day matters: a worktree made a minute ago, with no commit yet, is reachable from main too. Lock a
   worktree (`git worktree lock`) that a long run uses without writing to it.
@@ -105,7 +105,7 @@ def default_ref(repo):
 
 
 class Scan:
-    """One walk of a worktree, not following links and skipping `.git`: bytes on disk, newest mtime of any entry,
+    """One walk of a worktree, skipping links, Windows junctions and `.git`: bytes on disk, newest mtime of any entry,
     secret-like file names (relative paths) and whether any folder could not be read."""
 
     def __init__(self, path):
@@ -120,9 +120,12 @@ class Scan:
                             continue
                         try:
                             st = e.stat(follow_symlinks=False)
+                            link = e.is_symlink() or getattr(e, "is_junction", lambda: False)()
                         except OSError:
                             self.errors += 1
                             continue
+                        if link or getattr(st, "st_reparse_tag", 0):
+                            continue  # a link or Windows junction points outside: removing the worktree keeps its target
                         self.newest = max(self.newest, st.st_mtime)
                         if stat.S_ISDIR(st.st_mode):
                             stack.append(e.path)
@@ -229,7 +232,7 @@ def judge(repo, entry, base, gh, idle_days, now, cwd, merged_head=""):
     else:
         heads = gh.merged_heads(repo, branch)
         if heads and head in heads:
-            merged = "merged PR at this commit"
+            merged, grace = "merged PR at this commit", min(MERGED_GRACE_DAYS, idle_days)
     if merged:
         if idle >= grace:
             return "remove", merged, scan.size
