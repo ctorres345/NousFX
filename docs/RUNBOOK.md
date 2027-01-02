@@ -14,6 +14,7 @@ The steps I repeat by hand for NousFX. Each one changes my own machine only, exc
 | Monday, when the weekly skills report says `UPDATES` or `ERRORS` | [Update pinned skills](#update-pinned-skills) |
 | Every ticket in a Jira version is Done | [Cut a release](#cut-a-release) |
 | A new Claude model comes out | [Prune rules at a model release](#prune-rules-at-a-model-release) |
+| The disk is getting full, or about once a month | [Remove stale worktrees](#remove-stale-worktrees) |
 
 ## How it fits together
 
@@ -386,6 +387,25 @@ launchctl bootout gui/$(id -u)/com.nousfx.skills-check                          
 ```
 
 The job runs the script from the main checkout, so it works only after the PR that added the script is merged and that checkout is updated. An exit code of 1 means updates, 2 means errors; both still write the report. The skill repos are public, so `git` needs no GitHub login; a failure to reach them shows as `ERRORS` in `latest.md`.
+
+## Remove stale worktrees
+
+`after-merge` removes each merged ticket's worktree and sweeps its repo (NFX-365), but a ticket that never merged, or a repo with no recent merge, leaves worktrees behind. Sweep all projects by hand:
+
+1. See what would go. Nothing is removed yet; each line says `remove` or `keep`, the size and why:
+
+   ```bash
+   python3 -B ~/.agents/skills/after-merge/scripts/worktrees.py sweep --root ~/Projects
+   ```
+
+2. Read the `keep` lines: uncommitted changes, unpushed commits or a secret-like file mean work lives only there. Push or move it first if it matters.
+3. Remove the `remove` ones. The last line says how much space came back:
+
+   ```bash
+   python3 -B ~/.agents/skills/after-merge/scripts/worktrees.py sweep --root ~/Projects --apply
+   ```
+
+The rules are in [docs/worktrees.md](worktrees.md#removing-stale-worktrees). On Windows use `python` and `%USERPROFILE%\Projects`.
 
 ## Prune rules at a model release
 
