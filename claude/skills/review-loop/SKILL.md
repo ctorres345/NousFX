@@ -18,7 +18,7 @@ Count the changed lines: insertions + deletions from `git diff --shortstat <base
 - 100 changed lines or more: Invoke the `simplify` skill via the Skill tool on the same scope. If the skill cannot be invoked, say so and continue.
 - Then the Comment check: fix or justify every flag.
 
-Either way the reviewer sees the final code. Re-run the tests afterwards; if the cleanup broke them, fix or revert that change before starting the loop. Step 0 does not count as a round.
+Either way the reviewer sees the final code. Re-run the tests; if the cleanup broke them, fix or revert it before the loop. Step 0 is not a round, and its end is not a stop: go on in the same turn.
 
 ## Step 1: pick the tier
 

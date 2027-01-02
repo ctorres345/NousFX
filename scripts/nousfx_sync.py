@@ -16,6 +16,7 @@ Writes under <home>/.claude (tool "claude", the default):
   hooks/device_guard.py      PreToolUse: no new emulator or simulator without my OK (NFX-341)
   hooks/context_warn.py      PostToolUse, UserPromptSubmit: asks for /handoff when the context gets big (NFX-188)
   hooks/wave_switch.py       PreToolUse, SessionStart clear: one ticket per session (NFX-187)
+  hooks/unattended.py        SessionStart: the unattended rules, only when VIA_UNATTENDED is set (NFX-367)
   hooks/git_refs.py          the default-branch rule --mark shares with tier.py (NFX-108)
   agents/*.md                from harness/agents (roles; a folder with shared.md is one prompt for several agents)
                              and harness/models.toml (role -> model)
@@ -106,6 +107,8 @@ CLAUDE_HOOKS = (
     # Claude only: stops a second ticket in one session, and forgets the first on /clear (NFX-187)
     ClaudeHook("wave_switch.py", ("PreToolUse",), "Bash|PowerShell", 10, " --allow-override"),
     ClaudeHook("wave_switch.py", ("SessionStart",), "clear", 10),
+    # Claude only: tells an unattended run (VIA_UNATTENDED) that nobody answers; silent otherwise (NFX-367)
+    ClaudeHook("unattended.py", ("SessionStart",), None, 5),
 )
 # The parser and git_refs.py are imported by the gate, not registered (git_refs.py: --mark needs it, NFX-108)
 CLAUDE_HOOK_FILES = HOOK_FILES[1:] + nousfx_agy.MARK_FILES + tuple(dict.fromkeys(row.file for row in CLAUDE_HOOKS))

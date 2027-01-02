@@ -14,7 +14,7 @@ harness/overlays/agy.overlay.md    agy only: no Skill tool, review before PR by 
         v   python3 -B scripts/nousfx_sync.py [--tools claude,agy]
 ~/.claude/CLAUDE.md                generated, header holds a hash of the sources and names them by path
 ~/.claude/settings.json            review gate, device guard, drift warning, context-size warning, ticket-switch stop, NousBoard unread hook, deny list and auto-mode allow rules (other settings kept)
-~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py, testfail-running.py, device_guard.py, context_warn.py and wave_switch.py
+~/.claude/hooks/                   review-gate.py, pr_create_parser.py, git_refs.py, nousfx-drift.py, testfail-running.py, device_guard.py, context_warn.py, wave_switch.py and unattended.py
 ~/.gemini/config/plugins/nousfx/   (agy) hooks.json, and hooks/ with agy_gate.py, its own copy of the gate and device_guard.py
 ```
 
@@ -79,9 +79,15 @@ Sync registers `~/.claude/hooks/wave_switch.py` on `PreToolUse` (`Bash|PowerShel
 
 - A session's tickets are the ticket branches it moved to, committed to or pushed. The branch a checkout was already on counts only after the session commits or pushes there, so a fresh session that opens on the last ticket's branch can leave it.
 - Subagents are ignored. `bash -c`, scripts, `git switch -`, `git worktree add` and `gh pr checkout` are not looked into, and any error lets the command run.
-- To keep both tickets in one session, put `NOUSFX_SAME_SESSION=1` right before the git command (Bash only). The hook asks me, and sync writes an ask rule for it too. It stays blocked under `bypassPermissions` or `VIA_UNATTENDED`.
+- To keep both tickets in one session, put `NOUSFX_SAME_SESSION=1` right before the git command (Bash only). The hook asks me, and sync writes an ask rule for it too. It stays blocked under `bypassPermissions` or `VIA_UNATTENDED`, and under `VIA_UNATTENDED` the block tells Claude to stay on the current branch and finish that ticket instead of running `/handoff` (nobody could start the new session).
 - Cloud: `project-setup` copies and registers it like the context size warning, and a repo that is already set up needs `project-setup` again for the registration. Cloud has no ask rules, so it has no override: a real exception means a new thread.
 - To turn it off, remove both entries that name `wave_switch.py`; the next sync puts them back.
+
+## Unattended runs
+
+Sync registers `~/.claude/hooks/unattended.py` on `SessionStart` with no matcher (startup, resume, `/clear` and compaction). When `VIA_UNATTENDED` is `1`, `true` or `yes`, it adds a short rule block as context: nobody will answer, so keep going between steps and past a skill's phase break, take the safe default where a rule would ask and list it under "Decisions made without you", use a branch the task names, commit with plain `git commit`, open a PR only if the task says so, and stop and report at any safety block (gate, tier, hooks, merge, the default branch). Without the variable it prints nothing, so a session where I'm there keeps asking me. The NFX-358 eval runner sets it; so should any headless driver. Any error prints nothing (NFX-367).
+
+- To turn it off, remove the entry that names `unattended.py`; the next sync puts it back.
 
 ## Rules budget
 
