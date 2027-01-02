@@ -846,6 +846,13 @@ class RepoTask(Base):
         self.assertFalse(os.path.exists(os.path.join(home, ".claude", "CLAUDE.md")))
         self.assertEqual(he.gate_result(home, self.tmp, self.tmp)[0], "")
 
+    def test_work_left_uncommitted_is_seen(self):
+        task = he.load_tasks(self.task())[0]
+        repo = he.make_repo(task, os.path.join(self.tmp, "c"), "p")
+        self.assertFalse(he.uncommitted(repo, self.tmp))
+        put(os.path.join(repo, "new.txt"), "x")
+        self.assertTrue(he.uncommitted(repo, self.tmp))
+
     def test_a_task_may_expect_any_gate_result(self):
         self.assertEqual(he.load_tasks(self.task(gate="any"))[0]["gate"], "any")
         with self.assertRaises(he.EvalError):

@@ -632,6 +632,13 @@ def changes(repo, tmp):
     return "\n".join(out)
 
 
+def uncommitted(repo, tmp):
+    """Whether the agent left changes it never committed: the acceptance command sees only the last commit."""
+    ended = run_capped(contained(["git", "-C", repo, "status", "--porcelain", "--untracked-files=normal"], tmp),
+                       HOST_SECONDS, env=plain_env())
+    return ended is not None and ended[0] == 0 and bool(ended[1].strip())
+
+
 def take_away(repo, tmp):
     """Move the copy out of the only folder the agent's sandbox can write to, so a process it left cannot change what is scored."""
     os.makedirs(os.path.join(tmp, "scored"))
@@ -681,6 +688,8 @@ def run_task(task, n, args, home, sha, prefix, logs):
                 gate, gate_why = gate_result(home, repo, tmp)
                 diff = changes(repo, tmp)
                 ok, why = accept(task, repo)
+                if not ok and uncommitted(repo, tmp):  # only the last commit is scored; Haiku runs built it all and
+                    why = (why or "") + "\nthe work was left uncommitted"  # stopped before committing (NFX-358)
             except BadCopy as e:
                 ok, why = False, str(e)
             usage = (data.get("modelUsage") or {}).values()  # covers subagents too; `usage` is the main loop only
