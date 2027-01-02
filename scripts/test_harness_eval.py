@@ -846,6 +846,13 @@ class RepoTask(Base):
         self.assertFalse(os.path.exists(os.path.join(home, ".claude", "CLAUDE.md")))
         self.assertEqual(he.gate_result(home, self.tmp, self.tmp)[0], "")
 
+    def test_no_harness_keeps_every_subagent_on_the_run_model(self):
+        task = he.load_tasks(self.task())[0]
+        home = os.path.join(self.tmp, "home")
+        free = json.loads(he.claude_command(task, home, "haiku", 3.0, he.NO_HARNESS)[-1])
+        self.assertEqual(free["env"], {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"})
+        self.assertNotIn("env", json.loads(he.claude_command(task, home, "haiku", 3.0, "a" * 40)[-1]))
+
     def test_work_left_uncommitted_is_seen(self):
         task = he.load_tasks(self.task())[0]
         repo = he.make_repo(task, os.path.join(self.tmp, "c"), "p")

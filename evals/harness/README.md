@@ -89,7 +89,7 @@ Known limits of the set: all 8 come from one repo and one month, five touch the 
 
 To check the task files without calling a model: `python3 -B scripts/test_harness_eval.py RepoTask RealTicketAccept`. Add `NOUSFX_EVAL_ACCEPT=1` to also run each ticket's tests on its base and merge commits (about 2 minutes; `npm ci` needs the network).
 
-**No harness.** `--harness none` runs the same tasks with an empty eval home: Claude Code with none of NousFX's rules, skills, agents or hooks, and so no gate (its `gate` is empty). The sandbox and deny rules of the run still apply. Compare it with a run of a version to see what the harness adds, in passes and in tokens, cost and time (Cesar asked for it on 2027-01-02).
+**No harness.** `--harness none` runs the same tasks with an empty eval home: Claude Code with none of NousFX's rules, skills, agents or hooks, and so no gate (its `gate` is empty). The sandbox and deny rules of the run still apply. Compare it with a run of a version to see what the harness adds, in passes and in tokens, cost and time (Cesar asked for it on 2027-01-02). A run with no harness also keeps every subagent on the run's own model (`CLAUDE_CODE_SUBAGENT_MODEL` with `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` in the run's settings): the first free Haiku runs asked Fable to review, and Fable was most of their cost, so they compared Haiku with the harness against Haiku plus Fable.
 
 ## Expected spread
 

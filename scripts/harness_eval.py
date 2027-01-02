@@ -423,24 +423,29 @@ def hidden_paths(home, sha, task):
     return [p for p in out if not holds_needed(p)]
 
 
-def run_settings(home, hidden=()):
+def run_settings(home, hidden=(), only_model=""):
     """Settings for one run. The shell can write only in the repo copy, and `~` in it is the eval home: the skills name
-    ~/.claude and ~/.agents, which must be the version under test and not the live setup."""
+    ~/.claude and ~/.agents, which must be the version under test and not the live setup. `only_model` runs every
+    subagent on that model, so a run with no harness can't hand its work to a stronger one (NFX-358)."""
     real = nousfx_sync.user_home()
     live = [os.path.join(real, ".claude"), os.path.join(real, ".agents")] + list(hidden)
-    return {
+    settings = {
         "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
                     "failIfUnavailable": True, "filesystem": {"denyRead": live}},
         "permissions": {"deny": ["Read(/%s/**)" % p for p in live] + ["WebFetch", "WebSearch"]},
         "hooks": {"SessionStart": [{"hooks": [{"type": "command", "timeout": 10, "command":
                   "echo %s >> \"$CLAUDE_ENV_FILE\"" % shlex.quote("export HOME=" + shlex.quote(home))}]}]},
     }
+    if only_model:
+        settings["env"] = {"CLAUDE_CODE_SUBAGENT_MODEL": only_model, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"}
+    return settings
 
 
 def claude_command(task, home, model, budget, sha=""):
     hidden = hidden_paths(home, sha, task) if "repo" in task else ()
     return ["claude", "-p", task["prompt"], "--output-format", "json", "--model", model, "--permission-mode", "acceptEdits",
-            "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings", json.dumps(run_settings(home, hidden))]
+            "--strict-mcp-config", "--max-budget-usd", str(budget), "--settings",
+            json.dumps(run_settings(home, hidden, model if sha == NO_HARNESS else ""))]
 
 
 class Live:
