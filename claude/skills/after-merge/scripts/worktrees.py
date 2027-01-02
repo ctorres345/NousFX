@@ -49,6 +49,7 @@ SECRET_GLOBS = (".env*", "*.jks", "*.keystore", "keystore.properties", "*.p12", 
 APP_POOL = os.path.join(".claude", "worktrees")
 GIT_TIMEOUT = 60
 GH_TIMEOUT = 30
+NAME_SURROGATE = 0x20000000  # Windows reparse tags for links; cloud placeholders (OneDrive) are real files
 MERGED_GRACE_DAYS = 1.0  # a worktree made a minute ago, with no commit yet, is also "reachable from main"
 
 
@@ -124,7 +125,7 @@ class Scan:
                         except OSError:
                             self.errors += 1
                             continue
-                        if link or getattr(st, "st_reparse_tag", 0):
+                        if link or getattr(st, "st_reparse_tag", 0) & NAME_SURROGATE:
                             continue  # a link or Windows junction points outside: removing the worktree keeps its target
                         self.newest = max(self.newest, st.st_mtime)
                         if stat.S_ISDIR(st.st_mode):
