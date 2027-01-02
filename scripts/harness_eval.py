@@ -60,6 +60,7 @@ KEPT_IN_CONFIG = (".claude.json", ".credentials.json", "projects")
 SPREAD_PASSES, SPREAD_ROUNDS, SPREAD_TOKENS = 1, 1, 2.0
 SPREAD_SET = 0.25  # replayed tickets together: passes differ by at most 25% of their runs, and never less than 2 (NFX-358)
 APP_AGENT_FOLDERS = (".claude", ".agents")
+NO_HARNESS = "none"
 REPOS_FILE = "repos.json"  # in the state folder: {"yuyay": "/path/to/clone"}; default: a folder beside this repo
 
 
@@ -240,7 +241,12 @@ def unpack(sha, version):
 
 
 def load_harness(ref, state, home, prefix):
-    """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha."""
+    """Unpack the harness at `ref` and sync it into the cleared eval home with that version's own sync. Returns its sha.
+    `none` leaves the home empty: Claude Code with no rules, skills, agents or hooks of NousFX, for a run that shows what the
+    harness adds. The run's own settings (sandbox, deny rules) still apply."""
+    if ref == NO_HARNESS:
+        clear_home(home)
+        return NO_HARNESS
     sha = run_git(ROOT, "rev-parse", "--verify", ref + "^{commit}")
     version = os.path.join(state, "versions", sha)
     if not os.path.isdir(version):
@@ -555,6 +561,8 @@ def gate_result(home, repo, tmp):
     since `attest` can run the project's check command. The skills in the home are links into the unpacked versions, so it may
     read those too."""
     gate = [sys.executable, "-B", os.path.join(home, ".claude", "hooks", "review-gate.py")]
+    if not os.path.isfile(gate[-1]):
+        return "", "no harness, so no gate"
     readable = [os.path.join(home, ".claude", "hooks"), os.path.join(home, ".claude", "skills"),
                 os.path.join(home, ".agents", "skills"), os.path.join(os.path.dirname(home), "versions"),
                 os.path.join(nousfx_sync.user_home(), ".config", "nousfx", "local.toml")]
@@ -926,7 +934,7 @@ def main(argv=None):
     ls = sub.add_parser("list", help="print the tasks")
     r = sub.add_parser("run", help="run every task with one harness version (uses quota)")
     r.add_argument("--label", required=True, type=label)
-    r.add_argument("--harness", required=True, help="commit, tag or branch of this repo to test")
+    r.add_argument("--harness", required=True, help="commit, tag or branch of this repo to test, or none for no harness")
     r.add_argument("--weekly-percent", required=True, type=percent, help="weekly usage the app shows now; stops at %d" % WEEKLY_STOP)
     r.add_argument("--runs", type=positive, default=3, help="runs per task (default 3)")
     r.add_argument("--only", nargs="+", metavar="TASK", help="run these tasks only")

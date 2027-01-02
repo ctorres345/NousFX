@@ -838,6 +838,14 @@ class RepoTask(Base):
         he.move_transcripts(home, os.path.join(self.tmp, "logs"))
         self.assertIn("s1.jsonl-again", os.listdir(os.path.join(self.tmp, "logs")))
 
+    def test_no_harness_leaves_the_home_empty_and_has_no_gate(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(home, ".claude", "hooks"))
+        put(os.path.join(home, ".claude", "CLAUDE.md"), "old rules")
+        self.assertEqual(he.load_harness("none", self.tmp, home, "p"), "none")
+        self.assertFalse(os.path.exists(os.path.join(home, ".claude", "CLAUDE.md")))
+        self.assertEqual(he.gate_result(home, self.tmp, self.tmp)[0], "")
+
     def test_a_task_may_expect_any_gate_result(self):
         self.assertEqual(he.load_tasks(self.task(gate="any"))[0]["gate"], "any")
         with self.assertRaises(he.EvalError):
