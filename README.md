@@ -206,6 +206,7 @@ To use the spec-to-ticket flow, also run `/setup-matt-pocock-skills` once. It re
 | `claude/skills/handoff/` | `/handoff`: session handoff note |
 | `claude/skills/reflect/` | `/reflect`: saves lessons from a session with no ticket as a Claude Code memory note, or drafts a ticket for anything a check or a skill change should fix; never edits rules or skills |
 | `claude/skills/after-merge/` | Runs after a confirmed merge: deletes the branches, moves the Jira ticket to Done, renders the report, runs the retro once a wave is done, runs `/handoff` |
+| `claude/skills/ruminate/` | `/ruminate`: reads a project's past Claude chats (helpers, at most 3 at once) for corrections I gave 2 or more times that memory, rules and the watch ledger don't cover yet, shows a table, and saves each line I say yes to as a watch row, a memory note or a ticket. Idea from brainmaxxing (MIT) |
 | `claude/skills/jira-sync/` | `/jira-sync <KEY>`: read-only audit of a Jira board against its repo, plus a next-up list. Applies only approved fixes |
 | `claude/skills/prototype-fidelity/` | Rules for work based on an approved prototype: tickets, implementing, review, PR |
 | `claude/skills/project-setup/` | Sets up or audits a repo with the shared workflow |
