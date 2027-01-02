@@ -11,19 +11,23 @@ folder. It prints one line per worktree: `remove` or `keep`, its size, path, bra
 unless --apply is given; with --apply it removes the `remove` ones and runs `git worktree prune` in each repo, which
 clears entries whose folder is already gone.
 
-`remove` checks one worktree with the same rules, except that it needs no idle days (after-merge calls it for a
-merged ticket). It never removes the folder the command runs in.
+`remove` checks one worktree with the same rules. --merged-head (after-merge passes the merged PR's head commit)
+makes a worktree at exactly that commit count as merged, so a squash merge is seen without gh. It never removes the folder the command runs in.
 
 A worktree is removed only when all of these hold:
 - it is a linked worktree, not the main checkout, and not in the desktop app's pool (`<repo>/.claude/worktrees/`,
   which the app recycles and clears itself);
 - it is not locked (`git worktree lock`) and the current folder is not inside it;
 - `git status --porcelain` is empty, so no change and no untracked file that is not ignored;
-- no ignored file looks like a secret (.env*, *.jks, *.keystore, keystore.properties, *.p12, *.pem, *.key);
+- every folder in it can be read, and no file git does not track looks like a secret (.env*, *.jks, *.keystore,
+  keystore.properties, *.p12, *.pem, *.key, any case), also inside ignored folders such as build/;
 - its commits are safe: HEAD is reachable from origin's default branch, or `gh` shows a merged PR whose head is
   this branch at this very commit (a squash merge), or every commit of HEAD is on some remote branch;
-- it is merged and has had no git activity (HEAD, index, reflog) for a day, or it is unmerged and has had none for
-  --idle-days days. The day matters: a worktree made a minute ago, with no commit yet, is reachable from main too.
+- it is merged at this exact commit (a PR head), or merged by reachability and nothing in it changed for a day, or
+  it is unmerged and nothing changed for --idle-days days.
+  "Changed" is the newest mtime of any file or folder in it (build output included) and of its HEAD, index and
+  reflog. The day matters: a worktree made a minute ago, with no commit yet, is reachable from main too. Lock a
+  worktree (`git worktree lock`) that a long run uses without writing to it.
 Removing a worktree deletes its folder, build output included, and keeps the local branch.
 
 Without `gh` (or with --no-gh) only reachability counts as merged, so squash-merged branches wait for the idle rule
@@ -41,7 +45,7 @@ import subprocess
 import sys
 import time
 
-SECRET_GLOBS = (".env", ".env.*", "*.jks", "*.keystore", "keystore.properties", "*.p12", "*.pem", "*.key")
+SECRET_GLOBS = (".env*", "*.jks", "*.keystore", "keystore.properties", "*.p12", "*.pem", "*.key")  # lowercased names
 APP_POOL = os.path.join(".claude", "worktrees")
 GIT_TIMEOUT = 60
 GH_TIMEOUT = 30
@@ -100,25 +104,40 @@ def default_ref(repo):
     return ""
 
 
-def folder_size(path):
-    """Bytes on disk under path, not following links; unreadable entries count as 0."""
-    total, stack = 0, [path]
-    while stack:
-        try:
-            with os.scandir(stack.pop()) as it:
-                for e in it:
-                    try:
-                        st = e.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        stack.append(e.path)
-                    else:
+class Scan:
+    """One walk of a worktree, not following links and skipping `.git`: bytes on disk, newest mtime of any entry,
+    secret-like file names (relative paths) and whether any folder could not be read."""
+
+    def __init__(self, path):
+        self.size, self.newest, self.secrets, self.errors = 0, 0.0, [], 0
+        stack = [path]
+        while stack:
+            top = stack.pop()
+            try:
+                with os.scandir(top) as it:
+                    for e in it:
+                        if e.name == ".git" and top == path:
+                            continue
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                        except OSError:
+                            self.errors += 1
+                            continue
+                        self.newest = max(self.newest, st.st_mtime)
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append(e.path)
+                            continue
                         blocks = getattr(st, "st_blocks", None)
-                        total += blocks * 512 if blocks is not None else st.st_size
-        except OSError:
-            continue
-    return total
+                        self.size += blocks * 512 if blocks is not None else st.st_size
+                        if is_secret_name(e.name):
+                            self.secrets.append(os.path.relpath(e.path, path).replace(os.sep, "/"))
+            except OSError:
+                self.errors += 1
+
+
+def is_secret_name(name):
+    low = name.lower()
+    return any(fnmatch.fnmatchcase(low, g) for g in SECRET_GLOBS)
 
 
 def human(n):
@@ -129,29 +148,29 @@ def human(n):
     return str(n)
 
 
-def last_activity(wt):
-    """Newest mtime of the worktree's HEAD, index and HEAD reflog (its own git dir), or of the folder itself."""
+def git_activity(wt):
+    """Newest mtime of the worktree's own HEAD, index and HEAD reflog; 0 when none can be read."""
     rc, out = git(wt, "rev-parse", "--absolute-git-dir")
-    gitdir = out.strip() if not rc else ""
+    if rc:
+        return 0.0
     times = []
-    for p in ([os.path.join(gitdir, n) for n in ("HEAD", "index", os.path.join("logs", "HEAD"))] if gitdir else []) + [wt]:
+    for name in ("HEAD", "index", os.path.join("logs", "HEAD")):
         try:
-            times.append(os.stat(p).st_mtime)
+            times.append(os.stat(os.path.join(out.strip(), name)).st_mtime)
         except OSError:
             pass
     return max(times) if times else 0.0
 
 
-def secret_files(wt):
-    rc, out = git(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
-    found = []
-    for line in out.splitlines() if not rc else []:
-        if line.endswith("/"):
-            continue
-        base = line.rsplit("/", 1)[-1]
-        if any(fnmatch.fnmatch(base, g) for g in SECRET_GLOBS):
-            found.append(line)
-    return found
+def untracked_secrets(wt, names):
+    """The secret-like names git does not track (a tracked one is on the remote already). None if git fails."""
+    if not names:
+        return []
+    rc, out = git(wt, "ls-files", "-z")
+    if rc:
+        return None
+    tracked = set(out.split("\0"))
+    return [n for n in names if n not in tracked]
 
 
 class Gh:
@@ -176,44 +195,51 @@ class Gh:
         return self.cache[key]
 
 
-def judge(repo, entry, base, gh, idle_days, now, cwd):
-    """('remove' or 'keep', reason) for one linked worktree."""
+def judge(repo, entry, base, gh, idle_days, now, cwd, merged_head=""):
+    """(verdict, reason, size) for one linked worktree; verdict is 'remove' or 'keep', size None when not walked.
+    `merged_head` is a commit the caller knows was merged (after-merge passes the PR's head)."""
     wt, head, branch = entry["path"], entry["head"], entry["branch"]
     if inside(wt, os.path.join(repo, APP_POOL)):
-        return "keep", "desktop app pool (the app clears it)"
+        return "keep", "desktop app pool (the app clears it)", None
     if entry["prunable"] or not os.path.isdir(wt):
-        return "keep", "folder is gone (prune clears the entry)"
+        return "keep", "folder is gone (prune clears the entry)", None
     if entry["locked"]:
-        return "keep", "locked"
+        return "keep", "locked", None
     if inside(cwd, wt):
-        return "keep", "current folder is inside it"
-    idle = (now - last_activity(wt)) / 86400.0  # before any git call here could touch the index
+        return "keep", "current folder is inside it", None
+    scan = Scan(wt)
+    idle = (now - max(git_activity(wt), scan.newest)) / 86400.0
+    if scan.errors:
+        return "keep", "could not read %d entries, so it may hold work" % scan.errors, scan.size
     rc, out = git(wt, "status", "--porcelain", "--untracked-files=normal")
     if rc:
-        return "keep", "git status failed"
+        return "keep", "git status failed", scan.size
     if out.strip():
-        return "keep", "uncommitted or untracked changes (%d)" % len(out.splitlines())
-    secrets = secret_files(wt)
+        return "keep", "uncommitted or untracked changes (%d)" % len(out.splitlines()), scan.size
+    secrets = untracked_secrets(wt, scan.secrets)
+    if secrets is None:
+        return "keep", "secret check failed (git ls-files)", scan.size
     if secrets:
-        return "keep", "ignored secret-like file: " + ", ".join(secrets[:3])
-    merged = ""
-    if base and head and not git(repo, "merge-base", "--is-ancestor", head, base)[0]:
-        merged = "merged into " + base
-    if not merged:
+        return "keep", "ignored secret-like file: " + ", ".join(secrets[:3]), scan.size
+    merged, grace = "", 0.0
+    if merged_head and head == merged_head:
+        merged = "the merged PR's head"
+    elif base and head and not git(repo, "merge-base", "--is-ancestor", head, base)[0]:
+        merged, grace = "merged into " + base, min(MERGED_GRACE_DAYS, idle_days)
+    else:
         heads = gh.merged_heads(repo, branch)
         if heads and head in heads:
             merged = "merged PR at this commit"
     if merged:
-        grace = min(MERGED_GRACE_DAYS, idle_days)
         if idle >= grace:
-            return "remove", merged
-        return "keep", "%s, but active in the last day (a new worktree looks merged too)" % merged
+            return "remove", merged, scan.size
+        return "keep", "%s, but active in the last day (a new worktree looks merged too)" % merged, scan.size
     rc, out = git(repo, "rev-list", "--count", head, "--not", "--remotes")
     if rc or out.strip() != "0":
-        return "keep", "commits not on any remote (%s)" % (out.strip() or "?")
+        return "keep", "commits not on any remote (%s)" % (out.strip() or "?"), scan.size
     if idle >= idle_days:
-        return "remove", "pushed, idle %d days" % idle
-    return "keep", "not merged, idle %d of %d days" % (idle, idle_days)
+        return "remove", "pushed, idle %d days" % idle, scan.size
+    return "keep", "not merged, idle %d of %g days" % (idle, idle_days), scan.size
 
 
 def find_repos(roots, repos):
@@ -274,8 +300,7 @@ def cmd_sweep(args):
             fetch(repo)
         base = default_ref(repo)
         for entry in entries:
-            verdict, reason = judge(repo, entry, base, gh, args.idle_days, now, cwd)
-            size = folder_size(entry["path"]) if os.path.isdir(entry["path"]) else None
+            verdict, reason, size = judge(repo, entry, base, gh, args.idle_days, now, cwd)
             if verdict == "remove":
                 n_remove += 1
                 if args.apply:
@@ -310,8 +335,8 @@ def cmd_remove(args):
         return 3
     if not args.no_fetch:
         fetch(repo)
-    verdict, reason = judge(repo, entry, default_ref(repo), Gh(not args.no_gh), 0, time.time(), os.getcwd())
-    size = folder_size(wt)
+    verdict, reason, size = judge(repo, entry, default_ref(repo), Gh(not args.no_gh), args.idle_days,
+                                  time.time(), os.getcwd(), merged_head=args.merged_head)
     if verdict != "remove":
         show("keep", size, wt, entry["branch"], reason)
         return 3
@@ -333,11 +358,14 @@ def main(argv=None):
                                                                   "fully pushed worktree is removed (default 7)")
     r = sub.add_parser("remove", help="remove one worktree if it is safe")
     r.add_argument("--worktree", required=True)
+    r.add_argument("--merged-head", default="", help="the merged PR's head commit (gh pr view --json headRefOid): "
+                                                     "a worktree at exactly this commit counts as merged")
+    r.add_argument("--idle-days", type=float, default=7.0, help="as for sweep, for an unmerged worktree")
     for q in (s, r):
         q.add_argument("--no-fetch", action="store_true", help="do not fetch origin first")
         q.add_argument("--no-gh", action="store_true", help="do not ask gh about merged PRs")
     args = p.parse_args(argv)
-    if args.cmd == "sweep" and args.idle_days < 0:
+    if args.idle_days < 0:
         p.error("--idle-days must be 0 or more")
     try:
         return cmd_sweep(args) if args.cmd == "sweep" else cmd_remove(args)

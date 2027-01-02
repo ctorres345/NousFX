@@ -29,11 +29,12 @@ A worktree is removed only when nothing in it lives only there:
 |---|---|
 | Changes | `git status` shows a change or an untracked file that is not ignored |
 | Commits | HEAD is not merged (reachable from `origin/<default>`, or a merged PR at this exact commit per `gh`) and not every commit is on a remote |
-| Secrets | an ignored file looks like one (`.env*`, `*.jks`, `*.keystore`, `keystore.properties`, `*.p12`, `*.pem`, `*.key`) |
-| In use | it is locked, the command runs inside it, or it had git activity in the last day (merged) or the last 7 days (`--idle-days`, unmerged but pushed) |
+| Secrets | a file git does not track looks like one (`.env*`, `*.jks`, `*.keystore`, `keystore.properties`, `*.p12`, `*.pem`, `*.key`, any case), also inside `build/` or another ignored folder |
+| Unreadable | a folder in it cannot be read, so the checks above could miss something |
+| In use | it is locked, the command runs inside it, or any file in it (build output included) changed in the last day (merged) or the last 7 days (`--idle-days`, unmerged but pushed) |
 | Kind | it is the main checkout or in the app pool |
 
-Removing deletes the folder and its build output, never the branch. An unmerged but pushed worktree idle for 7 days is removed too: its commits are on the remote and the branch stays, so `git worktree add <path> <branch>` brings it back (the next build starts cold).
+Removing deletes the folder and its build output, never the branch. An unmerged but pushed worktree idle for 7 days is removed too: its commits are on the remote and the branch stays, so `git worktree add <path> <branch>` brings it back (the next build starts cold). A long run that only reads a worktree (an eval, a device test) should lock it with `git worktree lock <path>` and unlock it after.
 
 ## The trade-off
 

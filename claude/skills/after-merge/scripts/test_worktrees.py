@@ -63,11 +63,14 @@ class Base(unittest.TestCase):
         return path
 
     def age(self, path):
+        """Make everything in the worktree, and its own HEAD, index and reflog, look a month old."""
         gitdir = sh(path, "rev-parse", "--absolute-git-dir")
-        for p in (os.path.join(gitdir, "HEAD"), os.path.join(gitdir, "index"), os.path.join(gitdir, "logs", "HEAD"),
-                  path):
+        paths = [os.path.join(gitdir, "HEAD"), os.path.join(gitdir, "index"), os.path.join(gitdir, "logs", "HEAD")]
+        for top, dirs, files in os.walk(path):
+            paths += [os.path.join(top, n) for n in dirs + files]
+        for p in paths + [path]:
             if os.path.exists(p):
-                os.utime(p, (OLD, OLD))
+                os.utime(p, (OLD, OLD), follow_symlinks=False)
 
     def merge_to_main(self, key):
         sh(self.repo, "merge", "-q", "--no-ff", "-m", "merge " + key, "cesar/" + key)
@@ -195,12 +198,83 @@ class TestSafety(Base):
         self.assertNotIn(" %s " % self.repo, out)
         self.assertTrue(os.path.isdir(os.path.join(self.repo, ".git")))
 
+    def secret_verdict(self, rel, content="x"):
+        wt = self.worktree("NFX-1")
+        self.merge_to_main("NFX-1")
+        path = os.path.join(wt, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+        self.age(wt)
+        return wt, self.verdict(wt, "--apply")
+
+    def test_secret_inside_an_ignored_folder_is_kept(self):
+        wt, line = self.secret_verdict("build/signing/release.jks")
+        self.assertRegex(line, r"^keep .*secret-like.*build/signing/release.jks")
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_env_variants_and_upper_case_are_secret_like(self):
+        for rel in ("build/.envrc", "build/.env-local", "build/Release.JKS"):
+            with self.subTest(rel=rel):
+                self.setUp()
+                wt, line = self.secret_verdict(rel)
+                self.assertRegex(line, r"^keep .*secret-like")
+
+    def test_a_tracked_secret_like_file_does_not_block(self):
+        wt = self.worktree("NFX-1", old=False)
+        with open(os.path.join(wt, ".env.example"), "w") as f:
+            f.write("API_KEY=")
+        sh(wt, "add", ".")
+        sh(wt, "commit", "-q", "-m", "example")
+        sh(wt, "push", "-q", "origin", "cesar/NFX-1")
+        self.merge_to_main("NFX-1")
+        self.age(wt)
+        self.assertRegex(self.verdict(wt, "--apply"), r"^removed ")
+
+    def test_fresh_build_output_keeps_a_merged_worktree(self):
+        wt = self.worktree("NFX-1")
+        self.merge_to_main("NFX-1")
+        self.age(wt)
+        with open(os.path.join(wt, "build", "out.bin"), "ab") as f:
+            f.write(b"still building")
+        self.assertRegex(self.verdict(wt, "--apply"), r"^keep .*active in the last day")
+        self.assertTrue(os.path.isdir(wt))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads any folder")
+    def test_an_unreadable_folder_is_kept(self):
+        wt = self.worktree("NFX-1")
+        self.merge_to_main("NFX-1")
+        locked = os.path.join(wt, "build", "private")
+        os.makedirs(locked)
+        self.age(wt)
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        self.assertRegex(self.verdict(wt, "--apply"), r"^keep .*could not read")
+        self.assertTrue(os.path.isdir(wt))
+
     def test_remove_command_refuses_unsafe_and_removes_safe(self):
         wt = self.worktree("NFX-1", push=False, old=False)
         rc, out, _ = self.run_tool("remove", "--worktree", wt, "--no-gh")
         self.assertEqual(rc, 3)
         self.assertIn("not on any remote", out)
         sh(wt, "push", "-q", "origin", "cesar/NFX-1")
+        rc, out, _ = self.run_tool("remove", "--worktree", wt, "--no-gh")
+        self.assertEqual(rc, 3, "pushed but unmerged and active: kept")
+        self.assertIn("not merged", out)
+        rc, out, err = self.run_tool("remove", "--worktree", wt, "--no-gh", "--merged-head", sh(wt, "rev-parse", "HEAD"))
+        self.assertEqual(rc, 0, err + out)
+        self.assertIn("merged PR's head", out)
+        self.assertFalse(os.path.exists(wt))
+
+    def test_remove_command_keeps_a_new_worktree_with_no_commit(self):
+        wt = self.worktree("NFX-1", commit=False, push=False, old=False, build=False)
+        rc, out, _ = self.run_tool("remove", "--worktree", wt, "--no-gh", "--merged-head", "0" * 40)
+        self.assertEqual(rc, 3)
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_remove_command_removes_an_old_merged_worktree(self):
+        wt = self.worktree("NFX-1")
+        self.merge_to_main("NFX-1")
         rc, out, err = self.run_tool("remove", "--worktree", wt, "--no-gh")
         self.assertEqual(rc, 0, err + out)
         self.assertFalse(os.path.exists(wt))
@@ -303,6 +377,7 @@ class TestDocs(unittest.TestCase):
     def test_after_merge_removes_the_ticket_worktree_then_sweeps(self):
         skill = self.read("claude/skills/after-merge/SKILL.md")
         self.assertIn("~/.agents/skills/after-merge/scripts/worktrees.py remove --worktree", skill)
+        self.assertIn("--merged-head <headRefOid>", skill)
         self.assertIn("worktrees.py sweep --repo", skill)
         self.assertLess(skill.index("worktrees.py remove"), skill.index("git branch -d"),
                         "the worktree goes before the branch: git refuses to delete a branch a worktree holds")
