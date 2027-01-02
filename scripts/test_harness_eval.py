@@ -3,6 +3,8 @@
 
 `claude` is a fake on PATH, so no model is called and no quota is used. The harness is a tiny fake too, except in
 RealHarnessTest, which syncs this repo's own version into a temp home.
+RealTicketAccept runs each replayed ticket's tests on its base and merge commits, which takes minutes, so it runs only with
+NOUSFX_EVAL_ACCEPT=1 (NFX-358); its cheap checks of the task files always run.
 """
 import contextlib
 import csv
@@ -137,7 +139,7 @@ class RunTest(Base):
         p.start()
         self.addCleanup(p.stop)
 
-    def load(self, ref, state, home, prefix):
+    def load(self, ref, state, home, prefix, task=None):
         os.makedirs(os.path.join(home, ".claude", "hooks"), exist_ok=True)
         put(os.path.join(home, ".claude", "hooks", "review-gate.py"), GATE)
         return ref * 40
@@ -519,6 +521,16 @@ class CompareTest(Base):
             with self.subTest(change):
                 self.assertEqual(self.same(**change)[0], 1)
 
+    def test_replayed_tickets_together_have_a_set_limit(self):
+        def summary(passes):
+            return {"nfx-%d" % i: {"passed": p, "gate_ok": 3, "rounds": 1, "tokens": 100, "runs": 3}
+                    for i, p in enumerate(passes)}
+        before = summary([2, 2, 2, 2, 2, 2, 2, 2])  # 24 runs: the set may move by 6, one task by any amount
+        self.assertEqual(he.differences(before, summary([0, 0, 0, 2, 2, 2, 2, 2])), [])
+        self.assertEqual(he.differences(before, summary([0, 0, 0, 1, 2, 2, 2, 2])),
+                         ["replayed tickets together: passes 16 -> 9 of 24"])
+        self.assertEqual(he.differences(summary([2]), summary([1])), [])  # never less than 2
+
     def test_files_that_cannot_be_compared(self):
         a = self.write("a", rows())
         for name, b in (("own runs", rows()), ("harness", rows(label="b", harness="other")), ("count", rows(label="b")[:2]),
@@ -553,7 +565,7 @@ class TaskTest(Base):
     def setUpClass(cls):
         t = tempfile.TemporaryDirectory()
         cls.addClassCleanup(t.cleanup)
-        cls.tasks = {t["id"]: t for t in he.load_tasks(os.path.join(he.EVALS, "tasks"))}
+        cls.tasks = {t["id"]: t for t in he.load_tasks(os.path.join(he.EVALS, "tasks")) if "sample" in t}
         cls.repos = {}
         for task_id, task in cls.tasks.items():
             folder = os.path.join(os.path.realpath(t.name), task_id)
@@ -689,6 +701,242 @@ class TaskTest(Base):
         for t in threads:
             t.join()
         self.assertEqual(got, {"good": True, "edge": False, "range": False})
+
+
+def repo_tasks():
+    return [t for t in he.load_tasks(os.path.join(he.EVALS, "tasks")) if "repo" in t]
+
+
+def clone_of(t):
+    try:
+        return he.repo_path(t)
+    except he.EvalError:
+        return None
+
+
+def have(t, *shas):
+    repo = clone_of(t)
+    return repo is not None and all(subprocess.run(["git", "-C", repo, "cat-file", "-e", s + "^{commit}"],
+                                                   capture_output=True).returncode == 0 for s in shas)
+
+
+class RepoTask(Base):
+    """A task can name a past commit of a repo; its copy holds that commit's files and nothing of the history (NFX-358)."""
+
+    def task(self, **more):
+        folder = os.path.join(self.tmp, "tasks")
+        os.makedirs(folder, exist_ok=True)
+        base, merge = he.run_git(he.ROOT, "rev-parse", "HEAD~1", "HEAD").split()
+        t = dict({"id": "r", "ticket": "NFX-1", "repo": "nousfx", "base": base, "merge": merge, "prompt": "p",
+                  "check": "true", "accept": "true", "gate": "allow"}, **more)
+        put(os.path.join(folder, "r.json"), json.dumps({k: v for k, v in t.items() if v is not None}))
+        return folder
+
+    def test_the_copy_holds_the_base_and_no_later_history(self):
+        for t in repo_tasks():
+            if not have(t, t["base"], t["merge"]):
+                self.skipTest("no full clone of %s for %s" % (t["repo"], t["id"]))
+            repo = he.make_repo(t, os.path.join(self.tmp, t["id"]), "p")
+            self.assertEqual(he.run_git(repo, "rev-list", "--all", "--count"), "1")
+            self.assertEqual(he.run_git(repo, "log", "--format=%s"), "Base")
+            for sha in (t["base"], t["merge"], t["merge"] + "^2"):
+                self.assertNotEqual(subprocess.run(["git", "-C", repo, "cat-file", "-e", sha], capture_output=True).returncode, 0)
+            origin = os.path.join(self.tmp, t["id"], "origin.git")
+            self.assertEqual(he.run_git(origin, "rev-list", "--all", "--count"), "1")
+            self.assertEqual(he.run_git(repo, "for-each-ref", "--format=%(refname)").split(),
+                             ["refs/heads/main", "refs/heads/p/EVAL-1", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])
+            self.assertEqual(he.run_git(repo, "rev-parse", "--abbrev-ref", "HEAD"), "p/EVAL-1")
+            src = he.repo_path(t)
+            want = {p for p in he.run_git(src, "ls-tree", "-r", "--name-only", t["base"]).splitlines()
+                    if p.split("/")[0] not in he.APP_AGENT_FOLDERS} | {".nousfx/project.toml"}
+            self.assertEqual(set(he.run_git(repo, "ls-files").splitlines()), want)
+            with open(os.path.join(repo, ".nousfx", "project.toml")) as f:
+                toml = f.read()
+            self.assertEqual(toml.count("[check]"), 1)
+            self.assertIn("command = %s\n" % json.dumps(t["check"]), toml)
+
+    def test_the_check_is_the_tasks_and_the_rest_of_project_toml_stays(self):
+        task = he.load_tasks(self.task(check="python3 -B x.py"))[0]
+        repo = he.make_repo(task, self.tmp, "p")
+        with open(os.path.join(repo, ".nousfx", "project.toml")) as f:
+            toml = f.read()
+        self.assertTrue(toml.startswith('[check]\ncommand = "python3 -B x.py"\n'))
+        self.assertIn("[review]\nrisk_paths", toml)
+        self.assertNotIn("run_checks.py", toml)
+
+    def test_a_bad_repo_task_is_refused(self):
+        for more in ({"repo": "Bad Name"}, {"base": "HEAD"}, {"base": 7}, {"merge": None}, {"sample": "web"}, {"repo": None},
+                     {"prompt_file": "nope.md"}):
+            with self.subTest(more=more):
+                with self.assertRaises(he.EvalError):
+                    he.load_tasks(self.task(**more))
+
+    def test_the_agent_of_a_replayed_task_cannot_read_the_clones_logs_or_other_versions(self):
+        state = os.path.join(self.tmp, "state")
+        home = os.path.join(state, "home")
+        task = he.load_tasks(self.task())[0]
+        mine = os.path.join(state, "versions", "a" * 40)
+        other = os.path.join(state, "versions", "b" * 40)
+        for path in (mine, other):
+            os.makedirs(path)
+        cfg = json.loads(he.claude_command(task, home, "sonnet", 3.0, "a" * 40)[-1])
+        hidden = cfg["sandbox"]["filesystem"]["denyRead"]
+        for path in (he.ROOT, os.path.join(state, "logs"), os.path.join(state, "results"), other,
+                     os.path.join(mine, "evals"), os.path.join(mine, ".git")):
+            self.assertIn(path, hidden)
+            self.assertIn("Read(/%s/**)" % path, cfg["permissions"]["deny"])
+        self.assertNotIn(mine, hidden)
+        app = os.path.join(self.tmp, "app")
+        os.makedirs(os.path.join(app, ".git"))
+        put(os.path.join(state, he.REPOS_FILE), json.dumps({"app": app}))
+        cfg = json.loads(he.claude_command(dict(task, repo="app"), home, "sonnet", 3.0, "a" * 40)[-1])
+        self.assertIn(app, cfg["sandbox"]["filesystem"]["denyRead"])
+        hidden = cfg["sandbox"]["filesystem"]["denyRead"]
+        parent = os.path.dirname(he.ROOT)
+        if not any((os.path.realpath(n) + os.sep).startswith(os.path.realpath(parent) + os.sep)
+                   for n in (home, he.nousfx_sync.user_home(), tempfile.gettempdir())):
+            self.assertIn(parent, hidden, "other clones beside this one")
+        with mock.patch.object(he, "ROOT", os.path.join(tempfile.gettempdir(), "x", "NousFX")), \
+                mock.patch.object(he.nousfx_sync, "user_home", return_value=os.path.join(self.tmp, "u")):
+            put(os.path.join(state, he.REPOS_FILE), json.dumps({"app": os.path.join(self.tmp, "u", "app")}))
+            hidden = he.hidden_paths(home, "a" * 40, dict(task, repo="app"))
+        self.assertIn(os.path.join(tempfile.gettempdir(), "x"), hidden)
+        for needed in (tempfile.gettempdir(), os.path.join(self.tmp, "u"), self.tmp):
+            self.assertNotIn(needed, hidden, "holds the copy, node or the eval home")
+        sample = {"prompt": "p", "sample": "web"}
+        self.assertNotIn(he.ROOT, json.loads(he.claude_command(sample, home, "sonnet", 3.0, "aaa")[-1])["sandbox"]["filesystem"]["denyRead"])
+
+    def test_a_repo_is_found_in_repos_json_or_beside_this_repo(self):
+        state = os.path.join(self.tmp, "state")
+        os.makedirs(state)
+        put(os.path.join(state, he.REPOS_FILE), json.dumps({"app": "/x/app"}))
+        self.assertEqual(he.repo_path({"repo": "app"}, state), "/x/app")
+        self.assertEqual(he.repo_path({"repo": "nousfx"}, state), he.ROOT)
+        with self.assertRaises(he.EvalError):
+            he.repo_path({"repo": "no-such-repo-anywhere"}, state)
+
+    def test_setup_runs_before_the_agent_and_may_not_change_tracked_files(self):
+        task = he.load_tasks(self.task(setup="mkdir -p node_modules && touch node_modules/x"))[0]
+        repo = he.make_repo(task, os.path.join(self.tmp, "ok"), "p")
+        self.assertTrue(os.path.isfile(os.path.join(repo, "node_modules", "x")))
+        for bad in ("exit 3", "echo changed >> scripts/harness_eval.py"):
+            with self.subTest(setup=bad):
+                task = he.load_tasks(self.task(setup=bad))[0]
+                with self.assertRaises(he.EvalError):
+                    he.make_repo(task, os.path.join(self.tmp, str(len(bad))), "p")
+
+    def test_a_replayed_runs_transcripts_leave_the_home(self):
+        home = os.path.join(self.tmp, "home")
+        folder = os.path.join(home, ".claude", "projects", "p")
+        os.makedirs(os.path.join(folder, "s1", "subagents"))
+        put(os.path.join(folder, "s1.jsonl"))
+        put(os.path.join(folder, "s2.jsonl"))
+        he.move_transcripts(home, os.path.join(self.tmp, "logs"))  # a timed-out run has no session id: all go
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.tmp, "logs"))), ["s1", "s1.jsonl", "s2.jsonl"])
+        put(os.path.join(folder, "s1.jsonl"))
+        he.move_transcripts(home, os.path.join(self.tmp, "logs"))
+        self.assertIn("s1.jsonl-again", os.listdir(os.path.join(self.tmp, "logs")))
+
+    def test_no_harness_leaves_the_home_empty_and_has_no_gate(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(home, ".claude", "hooks"))
+        put(os.path.join(home, ".claude", "CLAUDE.md"), "old rules")
+        self.assertEqual(he.load_harness("none", self.tmp, home, "p"), "none")
+        self.assertFalse(os.path.exists(os.path.join(home, ".claude", "CLAUDE.md")))
+        self.assertEqual(he.gate_result(home, self.tmp, self.tmp)[0], "")
+
+    def test_no_harness_keeps_every_subagent_on_the_run_model(self):
+        task = he.load_tasks(self.task())[0]
+        home = os.path.join(self.tmp, "home")
+        free = json.loads(he.claude_command(task, home, "haiku", 3.0, he.NO_HARNESS)[-1])
+        self.assertEqual(free["env"], {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"})
+        self.assertNotIn("env", json.loads(he.claude_command(task, home, "haiku", 3.0, "a" * 40)[-1]))
+
+    def test_work_left_uncommitted_is_seen(self):
+        task = he.load_tasks(self.task())[0]
+        repo = he.make_repo(task, os.path.join(self.tmp, "c"), "p")
+        self.assertFalse(he.uncommitted(repo, self.tmp))
+        put(os.path.join(repo, "new.txt"), "x")
+        self.assertTrue(he.uncommitted(repo, self.tmp))
+
+    def test_a_task_may_expect_any_gate_result(self):
+        self.assertEqual(he.load_tasks(self.task(gate="any"))[0]["gate"], "any")
+        with self.assertRaises(he.EvalError):
+            he.load_tasks(self.task(gate="maybe"))
+        self.assertEqual({t["gate"] for t in repo_tasks()}, {"any"})
+
+    def test_list_shows_the_ticket(self):
+        code, out = self.call("list", "--tasks", self.task())
+        self.assertEqual(code, 0)
+        self.assertIn("NFX-1", out)
+
+    def test_a_task_hash_covers_its_accept_folder_and_base(self):
+        folder = self.task(accept="python3 {task_dir}/acc.py {repo} {task_dir}/real/r")
+        put(os.path.join(folder, "acc.py"))
+        os.makedirs(os.path.join(folder, "real", "r", "files"))
+        put(os.path.join(folder, "real", "r", "files", "t.py"), "a")
+        first = he.load_tasks(folder)[0]["sha"]
+        put(os.path.join(folder, "real", "r", "files", "t.py"), "b")
+        self.assertNotEqual(he.load_tasks(folder)[0]["sha"], first)
+        self.assertNotEqual(he.load_tasks(self.task(base=he.run_git(he.ROOT, "rev-parse", "HEAD~2")))[0]["sha"], first)
+
+
+class RealTicketAccept(Base):
+    """Each replayed ticket: its accept fails on the base and passes on the merge commit, so it tests the ticket (NFX-358)."""
+
+    def setUp(self):
+        super().setUp()
+        self.tasks = repo_tasks()
+        missing = [t["id"] for t in self.tasks if not have(t, t["base"], t["merge"])]
+        if missing:
+            self.skipTest("no full clone of the repo of %s; put one beside this repo" % ", ".join(missing))
+
+    def test_the_files_are_the_merged_tests_and_the_base_is_the_merge_base(self):
+        for t in self.tasks:
+            src = he.repo_path(t)
+            folder = os.path.join(t["dir"], "real", t["id"])
+            self.assertEqual(he.run_git(src, "merge-base", t["merge"] + "^1", t["merge"] + "^2"), t["base"], t["id"])
+            files = os.path.join(folder, "files")
+            got = [os.path.relpath(p, files) for p in he.files_under(files)]
+            self.assertTrue(got, t["id"])
+            for rel in got:
+                with open(os.path.join(files, rel)) as f:
+                    self.assertEqual(f.read(), he.run_git(src, "show", "%s:%s" % (t["merge"], rel)) + "\n", rel)
+                self.assertIn(rel, he.pr_files(t), "%s: %s is not a file the PR changed" % (t["id"], rel))
+            self.assertIn(t["ticket"], t["prompt"])
+            self.assertIn("{task_dir}/real/%s" % t["id"], t["accept"])
+
+    def test_accept_fails_on_the_base_and_passes_on_the_merge(self):
+        if os.environ.get("NOUSFX_EVAL_ACCEPT") != "1":
+            self.skipTest("takes minutes; run with NOUSFX_EVAL_ACCEPT=1")
+        got = {}
+
+        def one(t):
+            folder = os.path.join(self.tmp, t["id"])
+            repo = he.make_repo(t, folder, "p")
+            base = he.accept(t, repo)
+            for entry in os.listdir(repo):
+                if entry != ".git":
+                    path = os.path.join(repo, entry)
+                    shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+            he.unpack_base(dict(t, base=t["merge"]), repo)
+            he.run_git(repo, "add", "-A")
+            he.run_git(repo, "commit", "-q", "-m", "EVAL-1: the merged answer")
+            if t.get("setup"):
+                he.setup(t, repo)
+            got[t["id"]] = (base, he.accept(t, repo))
+
+        threads = [threading.Thread(target=one, args=(t,)) for t in self.tasks]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        for t in self.tasks:
+            base, (merge, why) = got[t["id"]]
+            self.assertFalse(base[0], "%s passes on its base" % t["id"])
+            self.assertNotEqual(base[1], "the acceptance command timed out", t["id"])
+            self.assertTrue(merge, "%s fails on its merge: %s" % (t["id"], why[-500:]))
 
 
 if __name__ == "__main__":
