@@ -9,7 +9,32 @@ Claude Code sessions in the desktop app run in git worktrees under `<repo>/.clau
 - **One `.git`.** Worktrees share the object store, refs and stash with the main checkout, so a new one costs seconds, not a clone.
 - **Warm caches.** A recycled worktree keeps its build output (Gradle, `node_modules`, DerivedData), so the next build is incremental.
 
-The app removes a worktree only after about 30 days idle, so no clean-up rule is needed.
+## Removing stale worktrees
+
+Worktrees fill the disk: each keeps its own build output (often 1 to 2 GB for an Android app). On 2027-01-02 the Mac had 62 old ticket worktrees using about 43 GB (NFX-365).
+
+| Kind | Where | Who removes it |
+|---|---|---|
+| Desktop app pool | `<repo>/.claude/worktrees/<name>` | The app, after about 30 days idle. NousFX only lists these. |
+| Ticket worktree (`git worktree add`) | beside the repo, `~/Projects/<repo>-<KEY>` | Nobody did before NFX-365. Now `after-merge` removes the ticket's own one, and `worktrees.py sweep` clears the rest. |
+
+`worktrees.py` lives in the `after-merge` skill (`~/.agents/skills/after-merge/scripts/worktrees.py`):
+
+- `worktrees.py sweep --root ~/Projects` lists every linked worktree of every repo there, with its size and `remove` or `keep` and why. Add `--apply` to remove the `remove` ones. `--repo <path>` sweeps one repo.
+- `worktrees.py remove --worktree <path>` checks and removes one (after-merge uses it).
+
+A worktree is removed only when nothing in it lives only there:
+
+| Check | Kept when |
+|---|---|
+| Changes | `git status` shows a change or an untracked file that is not ignored |
+| Commits | HEAD is not merged (reachable from `origin/<default>`, or a merged PR at this exact commit per `gh`) and not every commit is on a remote |
+| Secrets | a file git does not track looks like one (`.env*`, `*.jks`, `*.keystore`, `keystore.properties`, `*.p12`, `*.pem`, `*.key`, any case), also inside `build/` or another ignored folder |
+| Unreadable | a folder in it cannot be read, so the checks above could miss something |
+| In use | it is locked, the command runs inside it, or any file in it (build output included) changed in the last day (merged) or the last 7 days (`--idle-days`, unmerged but pushed) |
+| Kind | it is the main checkout or in the app pool |
+
+Removing deletes the folder and its build output, never the branch. An unmerged but pushed worktree idle for 7 days is removed too: its commits are on the remote and the branch stays, so `git worktree add <path> <branch>` brings it back (the next build starts cold). A long run that only reads a worktree (an eval, a device test) should lock it with `git worktree lock <path>` and unlock it after.
 
 ## The trade-off
 
