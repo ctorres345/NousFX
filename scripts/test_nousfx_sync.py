@@ -436,8 +436,8 @@ class DriftHookRegistration(Base):
         self.assertEqual(self.sync("--check").returncode, 0)  # in place: no false drift
         self.sync()
         cmds = [h["command"] for e in json.loads(read(self.settings))["hooks"]["SessionStart"] for h in e["hooks"]]
-        self.assertEqual([next(n for n in ("nousfx-drift.py", "wave_switch.py", "later.sh") if n in c) for c in cmds],
-                         ["nousfx-drift.py", "wave_switch.py", "later.sh"])
+        self.assertEqual([next(n for n in ("nousfx-drift.py", "wave_switch.py", "unattended.py", "later.sh") if n in c)
+                          for c in cmds], ["nousfx-drift.py", "wave_switch.py", "unattended.py", "later.sh"])
 
     def test_windows_command_uses_python_and_powershell(self):
         self.sync("--platform", "windows")
@@ -612,6 +612,28 @@ class WaveSwitchHook(Base):
         self.sync("--tools", "claude,agy")
         for base, _, files in os.walk(os.path.join(self.home, ".gemini")):
             self.assertNotIn("wave_switch.py", files, base)
+
+
+class UnattendedHook(Base):
+    """NFX-367: the unattended rules hook is one SessionStart row with no matcher, so compaction and /clear get it too."""
+
+    def entries(self):
+        return [e for e in json.loads(read(self.settings))["hooks"]["SessionStart"] if "unattended.py" in e["hooks"][0]["command"]]
+
+    def test_registered_once_on_every_session_start(self):
+        script = os.path.join(self.home, ".claude", "hooks", "unattended.py")
+        for _ in range(2):
+            self.assertEqual(self.sync().returncode, 0)
+            entry, = self.entries()
+            self.assertNotIn("matcher", entry, "startup, resume, clear and compact all need it")
+            self.assertEqual([h["command"] for h in entry["hooks"]], [f'python3 -I -B "{script}"'])
+        self.assertEqual(read(script), read(os.path.join(ROOT, "claude", "hooks", "unattended.py")))
+        self.assertEqual(self.sync("--check").returncode, 0)
+
+    def test_not_copied_for_agy(self):
+        self.sync("--tools", "claude,agy")
+        for base, _, files in os.walk(os.path.join(self.home, ".gemini")):
+            self.assertNotIn("unattended.py", files, base)
 
 
 class RulesBudget(Base):

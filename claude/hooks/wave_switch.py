@@ -13,6 +13,9 @@ branch on a later call, so a switch that failed leaves no trace. The branch a ch
 commits or pushes there: a fresh session often opens on the last ticket's branch and must be able to leave it.
 Subagent calls (`agent_id`) neither block nor count. `/clear` starts over.
 
+In an unattended run (VIA_UNATTENDED), the block says to stay and finish the current ticket instead, since /handoff
+and a new session would end the run with its work lost (NFX-367). Bypass mode keeps the /handoff text: Cesar may be there.
+
 Override: `NOUSFX_SAME_SESSION=1` right before that git command. The hook then asks the user, besides sync's ask rule
 (nousfx_deny.py), and still blocks when nobody can answer. Only a hook run with --allow-override takes it: sync
 registers it so, and project-setup does not, because cloud sessions have no ask rules.
@@ -49,6 +52,8 @@ NEW_BRANCH = {"switch": ("cC", {"--create", "--force-create", "--orphan"}), "che
 BLOCK = ("Blocked: this session already worked {old}, and this command starts {new}. One ticket per session: run /handoff, "
          "then start a new session with: continue from {note}. Only the user can decide to keep both tickets in this "
          "session (NousFX docs/sync.md, \"Ticket switch\").")
+ALONE = ("Blocked: this session already worked {old}, and this command starts {new}. One ticket per session, and this run "
+         "is unattended: stay on the current branch and finish {old} there; a branch the task names counts as that ticket's.")
 ASK = "This session already worked {old}. Approve only if you want it to start {new} too, in the same context."
 
 
@@ -276,9 +281,12 @@ def handoff_note(home, cwd):
     return "the handoff note"
 
 
+def unattended():
+    return os.environ.get("VIA_UNATTENDED", "").strip().lower() in ("1", "true", "yes")
+
+
 def somebody_can_answer(data):
-    return (data.get("permission_mode") != "bypassPermissions"
-            and os.environ.get("VIA_UNATTENDED", "").strip().lower() not in ("1", "true", "yes"))
+    return data.get("permission_mode") != "bypassPermissions" and not unattended()
 
 
 def main():
@@ -306,7 +314,10 @@ def main():
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                                                      "permissionDecisionReason": ASK.format(old=old, new=new)}}))
             return 0
-        print(BLOCK.format(old=old, new=new, note=handoff_note(home, cwd)), file=sys.stderr)
+        if not unattended():
+            print(BLOCK.format(old=old, new=new, note=handoff_note(home, cwd)), file=sys.stderr)
+        else:
+            print(ALONE.format(old=old, new=new), file=sys.stderr)
         return 2
     except Exception:
         return 0

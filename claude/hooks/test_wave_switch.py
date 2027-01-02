@@ -387,6 +387,25 @@ class Override(Base):
         self.blocks(self.SWITCH)
 
 
+class Unattended(Base):
+    """NFX-367: an unattended run's block says to stay and finish, since /handoff would end the run."""
+
+    def test_the_block_says_stay_and_finish_not_handoff(self):
+        self.do("git switch -c cesar/NFX-1")
+        self.env["VIA_UNATTENDED"] = "1"
+        reason = self.blocks("git switch -c cesar/NFX-2")
+        self.assertIn("stay on the current branch and finish NFX-1", reason)
+        self.assertNotIn("/handoff", reason)
+
+    def test_bypass_mode_keeps_the_handoff_text(self):
+        self.do("git switch -c cesar/NFX-1")
+        for extra in ({}, {"permission_mode": "bypassPermissions"}):
+            with self.subTest(**extra):
+                reason = self.blocks("git switch -c cesar/NFX-2", **extra)
+                self.assertIn("/handoff", reason)
+                self.assertNotIn("stay on the current branch", reason)
+
+
 class SameRulesAsTheGate(unittest.TestCase):
     def test_a_ticket_branch_is_the_same_thing_in_both(self):
         modules = []
